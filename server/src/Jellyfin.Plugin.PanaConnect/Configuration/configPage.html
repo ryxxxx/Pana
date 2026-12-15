@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Pana Connect</title>
+</head>
+<body>
+  <div id="PanaConnectConfigPage" data-role="page" class="page type-interior pluginConfigurationPage" data-require="emby-input,emby-button,emby-checkbox">
+    <div data-role="content">
+      <div class="content-primary">
+        <form id="PanaConnectConfigForm">
+          <div class="sectionTitleContainer flex align-items-center">
+            <h2 class="sectionTitle">Pana Connect Bridge</h2>
+          </div>
+          <p class="fieldDescription">
+            Proxies authenticated Jellyfin music requests to your private <strong>pana</strong> Docker container
+            so the Pana mobile app only logs in once and the companion container stays off the public internet.
+          </p>
+
+          <div class="inputContainer">
+            <label class="inputLabel inputLabelUnfocused" for="PanaApiBaseUrl">Internal Pana API Base URL</label>
+            <input id="PanaApiBaseUrl" name="PanaApiBaseUrl" type="url" is="emby-input" placeholder="http://pana:8080" />
+            <div class="fieldDescription">Internal Docker or LAN address of the <code>pana</code> container (e.g. <code>http://pana:8080</code>).</div>
+          </div>
+
+          <div class="inputContainer">
+            <label class="inputLabel inputLabelUnfocused" for="InternalApiSecret">Internal Shared Secret</label>
+            <input id="InternalApiSecret" name="InternalApiSecret" type="password" is="emby-input" />
+            <div class="fieldDescription">Must match <code>PANA__InternalApiSecret</code> on the <code>pana</code> container.</div>
+          </div>
+
+          <div class="checkboxContainer checkboxContainer-withDescription">
+            <label class="emby-checkbox-label">
+              <input id="AllowNonAdminAcquisitions" name="AllowNonAdminAcquisitions" type="checkbox" is="emby-checkbox" />
+              <span>Allow non-admin Jellyfin users to request downloads via Soulseek</span>
+            </label>
+          </div>
+
+          <div class="inputContainer">
+            <label class="inputLabel inputLabelUnfocused" for="ProxyTimeoutSeconds">Proxy Timeout (seconds)</label>
+            <input id="ProxyTimeoutSeconds" name="ProxyTimeoutSeconds" type="number" min="5" max="120" is="emby-input" />
+          </div>
+
+          <div>
+            <button is="emby-button" type="submit" class="raised button-submit block emby-button">
+              <span>Save</span>
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <script type="text/javascript">
+      (function () {
+        var pluginId = '8b4e3c51-6d47-4a1a-9f5c-32c8b09a1e42';
+        document.querySelector('#PanaConnectConfigPage').addEventListener('pageshow', function () {
+          Dashboard.showLoadingMsg();
+          ApiClient.getPluginConfiguration(pluginId).then(function (config) {
+            document.querySelector('#PanaApiBaseUrl').value = config.PanaApiBaseUrl || 'http://pana:8080';
+            document.querySelector('#InternalApiSecret').value = config.InternalApiSecret || '';
+            document.querySelector('#AllowNonAdminAcquisitions').checked = config.AllowNonAdminAcquisitions !== false;
+            document.querySelector('#ProxyTimeoutSeconds').value = config.ProxyTimeoutSeconds || 30;
+            Dashboard.hideLoadingMsg();
+          });
+        });
+
+        document.querySelector('#PanaConnectConfigForm').addEventListener('submit', function (e) {
+          e.preventDefault();
+          Dashboard.showLoadingMsg();
+          ApiClient.getPluginConfiguration(pluginId).then(function (config) {
+            config.PanaApiBaseUrl = document.querySelector('#PanaApiBaseUrl').value.trim();
+            config.InternalApiSecret = document.querySelector('#InternalApiSecret').value;
+            config.AllowNonAdminAcquisitions = document.querySelector('#AllowNonAdminAcquisitions').checked;
+            config.ProxyTimeoutSeconds = parseInt(document.querySelector('#ProxyTimeoutSeconds').value || '30', 10);
+            ApiClient.updatePluginConfiguration(pluginId, config).then(function (result) {
+              Dashboard.processPluginConfigurationUpdateResult(result);
+            });
+          });
+          return false;
+        });
+      })();
+    </script>
+  </div>
+</body>
+</html>

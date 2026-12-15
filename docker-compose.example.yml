@@ -1,0 +1,40 @@
+# Example Docker Compose wiring `pana` privately alongside your existing
+# Jellyfin 12.4 server and gluetun + slskd stack.
+# `pana` is NEVER exposed to the public internet—Jellyfin's `Pana Connect`
+# plugin proxies authenticated requests internally over `media-net`.
+
+services:
+  pana:
+    build:
+      context: ./server
+      dockerfile: src/Pana.Server/Dockerfile
+    image: pana:latest
+    container_name: pana
+    restart: unless-stopped
+    environment:
+      # Shared secret also entered in Jellyfin Dashboard -> Plugins -> Pana Connect
+      - PANA__InternalApiSecret=change-me-to-a-long-random-secret
+      # Internal URL to your Jellyfin 12.4 server (for targeted folder library scans)
+      - PANA__Jellyfin__BaseUrl=http://jellyfin:8096
+      - PANA__Jellyfin__ApiKey=your-jellyfin-admin-api-key
+      # Existing slskd instance routed behind gluetun
+      - PANA__Slskd__BaseUrl=http://gluetun:5030
+      - PANA__Slskd__ApiKey=your-slskd-api-key
+      # Configurable audio ingestion target (server default: Opus 160 kbps)
+      - PANA__Audio__Codec=opus
+      - PANA__Audio__BitrateKbps=160
+      - PANA__Paths__SlskdDownloads=/downloads
+      - PANA__Paths__MusicLibrary=/music
+      - PANA__Paths__DatabasePath=/data/pana.db
+      # MusicBrainz contact string (required by MusicBrainz API policy)
+      - PANA__MusicBrainz__UserAgent=Pana/1.0 (https://github.com/yourname/pana)
+    volumes:
+      - ./data/pana:/data
+      - /path/to/slskd/downloads:/downloads
+      - /path/to/jellyfin/music:/music
+    networks:
+      - media-net
+
+networks:
+  media-net:
+    external: true

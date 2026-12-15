@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Pana.Contracts/Pana.Contracts.csproj" />
+    <Project Path="src/Jellyfin.Plugin.PanaConnect/Jellyfin.Plugin.PanaConnect.csproj" />
+    <Project Path="src/Pana.Server/Pana.Server.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Pana.Server.Tests/Pana.Server.Tests.csproj" />
+  </Folder>
+</Solution>

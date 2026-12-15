@@ -1,0 +1,202 @@
+using System.Net.Http.Json;
+using System.Text.Json;
+using Microsoft.Extensions.Options;
+using Pana.Server.Configuration;
+
+namespace Pana.Server.Services;
+
+public sealed record SlskdCandidate(
+    string Username,
+    string Filename,
+    long SizeBytes,
+    int? BitRate,
+    int? LengthSeconds,
+    int Score
+);
+
+/// <summary>
+/// Paced REST client targeting your existing `slskd` container behind `gluetun`
+/// (e.g. http://gluetun:5030). Enforces minimum search spacing to avoid Soulseek drops.
+/// </summary>
+public sealed class SlskdClient
+{
+    private readonly HttpClient _http;
+    private readonly SlskdOptions _options;
+    private readonly ILogger<SlskdClient> _logger;
+    private readonly SemaphoreSlim _searchPaceLock = new(1, 1);
+    private DateTimeOffset _lastSearchUtc = DateTimeOffset.MinValue;
+
+    public SlskdClient(HttpClient http, IOptions<PanaOptions> options, ILogger<SlskdClient> logger)
+    {
+        _http = http;
+        _options = options.Value.Slskd;
+        _logger = logger;
+    }
+
+    public bool IsConfigured => !string.IsNullOrWhiteSpace(_options.BaseUrl);
+
+    public async Task<bool> CheckHealthAsync(CancellationToken ct = default)
+    {
+        if (!IsConfigured) return false;
+        try
+        {
+            using var req = CreateRequest(HttpMethod.Get, "/api/v0/application");
+            using var resp = await _http.SendAsync(req, ct);
+            return resp.IsSuccessStatusCode;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public async Task<IReadOnlyList<SlskdCandidate>> SearchAndScoreCandidatesAsync(
+        string query,
+        int? expectedDurationMs,
+        CancellationToken ct = default)
+    {
+        if (!IsConfigured) return [];
+
+        await _searchPaceLock.WaitAsync(ct);
+        try
+        {
+            var minGap = TimeSpan.FromMilliseconds(Math.Max(1500, _options.SearchMinIntervalMs));
+            var elapsed = DateTimeOffset.UtcNow - _lastSearchUtc;
+            if (elapsed < minGap)
+            {
+                await Task.Delay(minGap - elapsed, ct);
+            }
+            _lastSearchUtc = DateTimeOffset.UtcNow;
+        }
+        finally
+        {
+            _searchPaceLock.Release();
+        }
+
+        var searchId = Guid.NewGuid().ToString();
+        using (var postReq = CreateRequest(HttpMethod.Post, "/api/v0/searches"))
+        {
+            postReq.Content = JsonContent.Create(new
+            {
+                id = searchId,
+                searchText = query,
+                filterResponses = true,
+                minimumPeerUploadSpeed = 0,
+                searchTimeout = Math.Max(4000, _options.SearchWaitMs)
+            });
+            using var postResp = await _http.SendAsync(postReq, ct);
+            if (!postResp.IsSuccessStatusCode)
+            {
+                _logger.LogWarning("slskd search submit returned {Status} for {Query}", postResp.StatusCode, query);
+                return [];
+            }
+        }
+
+        await Task.Delay(TimeSpan.FromMilliseconds(Math.Clamp(_options.SearchWaitMs, 2000, 15000)), ct);
+
+        using var getReq = CreateRequest(HttpMethod.Get, $"/api/v0/searches/{searchId}/responses");
+        using var getResp = await _http.SendAsync(getReq, ct);
+        if (!getResp.IsSuccessStatusCode) return [];
+
+        var candidates = new List<SlskdCandidate>();
+        using var doc = await JsonDocument.ParseAsync(await getResp.Content.ReadAsStreamAsync(ct), cancellationToken: ct);
+        if (doc.RootElement.ValueKind != JsonValueKind.Array) return [];
+
+        foreach (var peer in doc.RootElement.EnumerateArray())
+        {
+            var username = peer.TryGetProperty("username", out var uEl) ? uEl.GetString() ?? "" : "";
+            var hasFreeSlot = peer.TryGetProperty("hasFreeUploadSlot", out var sEl) && sEl.ValueKind == JsonValueKind.True;
+            var uploadSpeed = peer.TryGetProperty("uploadSpeed", out var spEl) && spEl.ValueKind == JsonValueKind.Number ? spEl.GetInt64() : 0L;
+
+            if (!peer.TryGetProperty("files", out var files) || files.ValueKind != JsonValueKind.Array) continue;
+
+            foreach (var f in files.EnumerateArray())
+            {
+                var filename = f.TryGetProperty("filename", out var fnEl) ? fnEl.GetString() ?? "" : "";
+                var size = f.TryGetProperty("size", out var szEl) && szEl.ValueKind == JsonValueKind.Number ? szEl.GetInt64() : 0L;
+                int? bitrate = f.TryGetProperty("bitRate", out var brEl) && brEl.ValueKind == JsonValueKind.Number ? brEl.GetInt32() : null;
+                int? lengthSec = f.TryGetProperty("length", out var lnEl) && lnEl.ValueKind == JsonValueKind.Number ? lnEl.GetInt32() : null;
+
+                var score = ScoreCandidate(filename, bitrate, lengthSec, expectedDurationMs, hasFreeSlot, uploadSpeed);
+                if (score > 0)
+                {
+                    candidates.Add(new SlskdCandidate(username, filename, size, bitrate, lengthSec, score));
+                }
+            }
+        }
+
+        // Clean up search in slskd
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                using var delReq = CreateRequest(HttpMethod.Delete, $"/api/v0/searches/{searchId}");
+                await _http.SendAsync(delReq);
+            }
+            catch { /* non-fatal */ }
+        });
+
+        return candidates.OrderByDescending(c => c.Score).Take(10).ToList();
+    }
+
+    public async Task<bool> EnqueueDownloadAsync(SlskdCandidate candidate, CancellationToken ct = default)
+    {
+        if (!IsConfigured) return false;
+        using var req = CreateRequest(HttpMethod.Post, $"/api/v0/transfers/downloads/{Uri.EscapeDataString(candidate.Username)}");
+        req.Content = JsonContent.Create(new[]
+        {
+            new { filename = candidate.Filename, size = candidate.SizeBytes }
+        });
+        using var resp = await _http.SendAsync(req, ct);
+        return resp.IsSuccessStatusCode;
+    }
+
+    /// <summary>
+    /// Scores Soulseek files for high-fidelity conversion into Opus 160:
+    /// prefers lossless FLAC/WAV -> high-bitrate Opus/MP3 320 -> rejects low-bitrate transcodes.
+    /// </summary>
+    public static int ScoreCandidate(
+        string filename,
+        int? bitrateKbps,
+        int? lengthSeconds,
+        int? expectedDurationMs,
+        bool hasFreeSlot,
+        long uploadSpeed)
+    {
+        var ext = Path.GetExtension(filename).ToLowerInvariant();
+        var score = ext switch
+        {
+            ".flac" => 100,
+            ".wav" or ".alac" => 90,
+            ".opus" when (bitrateKbps ?? 160) >= 160 => 82,
+            ".mp3" when (bitrateKbps ?? 0) >= 320 => 78,
+            ".m4a" or ".aac" when (bitrateKbps ?? 0) >= 256 => 72,
+            ".mp3" when (bitrateKbps ?? 0) >= 192 => 45,
+            _ => 0
+        };
+
+        if (score == 0) return 0;
+
+        if (expectedDurationMs is > 0 && lengthSeconds is > 0)
+        {
+            var diffSec = Math.Abs(lengthSeconds.Value - (expectedDurationMs.Value / 1000.0));
+            if (diffSec > 18) return 0; // likely wrong remix/radio edit
+            if (diffSec <= 3) score += 15;
+        }
+
+        if (hasFreeSlot) score += 12;
+        if (uploadSpeed > 500_000) score += 8;
+
+        return score;
+    }
+
+    private HttpRequestMessage CreateRequest(HttpMethod method, string relativePath)
+    {
+        var req = new HttpRequestMessage(method, $"{_options.BaseUrl.TrimEnd('/')}{relativePath}");
+        if (!string.IsNullOrWhiteSpace(_options.ApiKey))
+        {
+            req.Headers.TryAddWithoutValidation("X-API-Key", _options.ApiKey);
+        }
+        return req;
+    }
+}
