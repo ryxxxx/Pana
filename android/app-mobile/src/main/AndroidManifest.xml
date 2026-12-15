@@ -8,7 +8,7 @@
 
     <application
         android:allowBackup="true"
-        android:label="Pana"
+        android:label="@string/app_name"
         android:supportsRtl="true"
         android:usesCleartextTraffic="true"
         android:theme="@style/Theme.Pana">
@@ -24,7 +24,7 @@
             </intent-filter>
 
             <!-- Level 1 Playlist Import: Android OS Share Sheet receiver for Spotify & Apple Music links -->
-            <intent-filter android:label="Import to Pana">
+            <intent-filter android:label="@string/share_import_label">
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="text/plain" />

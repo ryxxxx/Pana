@@ -41,9 +41,10 @@ public sealed class PanaConnectController : ControllerBase
     }
 
     /// <summary>
-    /// Lightweight discovery endpoint so the Pana Android app knows Pana Connect
-    /// is installed and active on this Jellyfin server.
+    /// Lightweight discovery endpoint so the Pana Android app can verify
+    /// Pana Connect is installed and configured before signing in.
     /// </summary>
+    [AllowAnonymous]
     [HttpGet("status")]
     public IActionResult GetBridgeStatus()
     {

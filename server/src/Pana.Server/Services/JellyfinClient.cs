@@ -30,12 +30,14 @@ public sealed class JellyfinClient : IJellyfinClient
 {
     private readonly HttpClient _http;
     private readonly JellyfinOptions _options;
+    private readonly PathsOptions _paths;
     private readonly ILogger<JellyfinClient> _logger;
 
     public JellyfinClient(HttpClient http, IOptions<PanaOptions> options, ILogger<JellyfinClient> logger)
     {
         _http = http;
         _options = options.Value.Jellyfin;
+        _paths = options.Value.Paths;
         _logger = logger;
     }
 
@@ -67,13 +69,14 @@ public sealed class JellyfinClient : IJellyfinClient
             var baseUrl = _options.BaseUrl.TrimEnd('/');
             if (!string.IsNullOrWhiteSpace(pathHint))
             {
+                var mappedPath = MapPathForJellyfin(pathHint);
                 // Targeted Jellyfin 12.4 notification so newly imported tracks appear in seconds
                 using var targetedReq = CreateAuthedRequest(HttpMethod.Post, $"{baseUrl}/Library/Media/Updated");
                 targetedReq.Content = JsonContent.Create(new
                 {
                     Updates = new[]
                     {
-                        new { Path = pathHint, UpdateType = "Created" }
+                        new { Path = mappedPath, UpdateType = "Created" }
                     }
                 });
                 using var targetedResp = await _http.SendAsync(targetedReq, ct);
@@ -91,6 +94,17 @@ public sealed class JellyfinClient : IJellyfinClient
         {
             _logger.LogWarning(ex, "Failed to notify Jellyfin for library refresh (pathHint={PathHint})", pathHint);
         }
+    }
+
+    private string MapPathForJellyfin(string localPath)
+    {
+        if (string.IsNullOrWhiteSpace(_paths.JellyfinMusicLibrary)) return localPath;
+        var srcPrefix = _paths.MusicLibrary.TrimEnd('/');
+        if (localPath.StartsWith(srcPrefix, StringComparison.Ordinal))
+        {
+            return _paths.JellyfinMusicLibrary.TrimEnd('/') + localPath[srcPrefix.Length..];
+        }
+        return localPath;
     }
 
     private HttpRequestMessage CreateAuthedRequest(HttpMethod method, string url)

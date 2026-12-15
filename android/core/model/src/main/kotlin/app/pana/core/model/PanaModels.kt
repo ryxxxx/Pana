@@ -32,12 +32,14 @@ data class Track(
     val durationMs: Long = 0L,
     val coverUrl: String? = null,
     val streamUrl: String? = null,
+    val localFilePath: String? = null,
     val estimatedSizeBytes: Long = 4_500_000L, // ~4.5 MB default for Opus 160
     val isAvailableOnJellyfin: Boolean = true,
     val isCachedOffline: Boolean = false,
     val acquisitionState: AcquisitionState = if (isAvailableOnJellyfin) AcquisitionState.COMPLETED else AcquisitionState.NOT_REQUESTED,
     val musicBrainzRecordingId: String? = null,
-    val musicBrainzReleaseGroupId: String? = null
+    val musicBrainzReleaseGroupId: String? = null,
+    val playlistItemId: String? = null
 )
 
 @Serializable
@@ -52,6 +54,7 @@ data class MusicCollection(
     val musicBrainzReleaseGroupId: String? = null,
     val totalTrackCount: Int,
     val ownedTrackCount: Int,
+    val isPinned: Boolean = false,
     val isExplicitlyDownloaded: Boolean = false,
     val isAutoCachedOffline: Boolean = false,
     val lastAccessedEpochMs: Long = 0L,
@@ -93,6 +96,17 @@ data class ImportedPlaylistPreview(
     val matchedCount: Int,
     val missingCount: Int,
     val tracks: List<Track>
+)
+
+@Serializable
+data class AcquisitionJob(
+    val jobId: String,
+    val displayTitle: String,
+    val displayArtist: String,
+    val state: AcquisitionState,
+    val progressPercent: Int,
+    val statusDetail: String? = null,
+    val outputCodecSummary: String? = null
 )
 
 @Serializable

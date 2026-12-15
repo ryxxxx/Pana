@@ -49,6 +49,11 @@ public sealed class PathsOptions
 {
     public string SlskdDownloads { get; set; } = "/downloads";
     public string MusicLibrary { get; set; } = "/music";
+    /// <summary>
+    /// Optional path prefix as seen inside the Jellyfin container (e.g. "/data/library/music")
+    /// when different from pana's MusicLibrary mount ("/music"), used for targeted /Library/Media/Updated calls.
+    /// </summary>
+    public string JellyfinMusicLibrary { get; set; } = string.Empty;
     public string DatabasePath { get; set; } = "data/pana.db";
 }
 

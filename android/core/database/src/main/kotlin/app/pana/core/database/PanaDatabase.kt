@@ -11,6 +11,10 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import app.pana.core.model.AcquisitionState
+import app.pana.core.model.CollectionKind
+import app.pana.core.model.MusicCollection
+import app.pana.core.model.Track
 import kotlinx.coroutines.flow.Flow
 
 @Entity(tableName = "tracks")
@@ -27,7 +31,8 @@ data class TrackEntity(
     val streamUrl: String?,
     val estimatedSizeBytes: Long,
     val isAvailableOnJellyfin: Boolean,
-    val localFilePath: String?
+    val acquisitionState: Int = 0,
+    val localFilePath: String? = null
 )
 
 @Fts4(contentEntity = TrackEntity::class)
@@ -45,10 +50,12 @@ data class CollectionEntity(
     val title: String,
     val subtitle: String,
     val artist: String?,
+    val releaseYear: Int?,
     val coverUrl: String?,
     val musicBrainzReleaseGroupId: String?,
     val totalTrackCount: Int,
     val ownedTrackCount: Int,
+    val isPinned: Boolean,
     val isExplicitlyDownloaded: Boolean,
     val isAutoCachedOffline: Boolean,
     val lastAccessedEpochMs: Long
@@ -73,8 +80,30 @@ interface PanaDao {
     )
     suspend fun searchLocalTracksFts(ftsQuery: String): List<TrackEntity>
 
-    @Query("SELECT * FROM collections ORDER BY kind DESC, lastAccessedEpochMs DESC")
+    @Query("SELECT * FROM collections ORDER BY isPinned DESC, lastAccessedEpochMs DESC")
     fun observeCollections(): Flow<List<CollectionEntity>>
+
+    @Query("SELECT * FROM collections ORDER BY isPinned DESC, lastAccessedEpochMs DESC")
+    suspend fun getAllCollections(): List<CollectionEntity>
+
+    @Query("SELECT * FROM tracks")
+    suspend fun getAllTracks(): List<TrackEntity>
+
+    @Query("SELECT * FROM tracks WHERE localFilePath IS NOT NULL")
+    suspend fun getDownloadedTracks(): List<TrackEntity>
+
+    @Query("SELECT * FROM collection_tracks ORDER BY position ASC")
+    suspend fun getAllCrossRefs(): List<CollectionTrackCrossRef>
+
+    @Query(
+        """
+        SELECT t.* FROM tracks t
+        INNER JOIN collection_tracks ct ON t.id = ct.trackId
+        WHERE ct.collectionId = :collectionId
+        ORDER BY ct.position ASC
+        """
+    )
+    suspend fun getTracksForCollection(collectionId: String): List<TrackEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertTracks(tracks: List<TrackEntity>)
@@ -85,12 +114,106 @@ interface PanaDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertCrossRefs(refs: List<CollectionTrackCrossRef>)
 
+    @Query("DELETE FROM collection_tracks WHERE collectionId = :collectionId")
+    suspend fun clearCrossRefsForCollection(collectionId: String)
+
+    @Query("UPDATE tracks SET localFilePath = :localFilePath, estimatedSizeBytes = :sizeBytes WHERE id = :trackId")
+    suspend fun updateTrackLocalFile(trackId: String, localFilePath: String, sizeBytes: Long)
+
+    @Query("UPDATE tracks SET localFilePath = NULL WHERE id = :trackId")
+    suspend fun clearTrackLocalFile(trackId: String)
+
+    @Query("UPDATE collections SET isPinned = :pinned WHERE id = :collectionId")
+    suspend fun setCollectionPinned(collectionId: String, pinned: Boolean)
+
     @Query("UPDATE collections SET isExplicitlyDownloaded = :downloaded WHERE id = :collectionId")
     suspend fun setCollectionExplicitlyDownloaded(collectionId: String, downloaded: Boolean)
 
     @Query("UPDATE collections SET isAutoCachedOffline = :autoCached WHERE id = :collectionId")
     suspend fun setCollectionAutoCached(collectionId: String, autoCached: Boolean)
+
+    @Query("UPDATE collections SET lastAccessedEpochMs = :epochMs WHERE id = :collectionId")
+    suspend fun setCollectionLastAccessed(collectionId: String, epochMs: Long)
+
+    @Query("DELETE FROM tracks")
+    suspend fun clearTracks()
+
+    @Query("DELETE FROM collections")
+    suspend fun clearCollections()
+
+    @Query("DELETE FROM collection_tracks")
+    suspend fun clearCrossRefs()
 }
+
+fun TrackEntity.toDomain(): Track = Track(
+    id = id,
+    title = title,
+    artist = artist,
+    albumTitle = albumTitle,
+    albumId = albumId,
+    discNumber = discNumber,
+    trackNumber = trackNumber,
+    durationMs = durationMs,
+    coverUrl = coverUrl,
+    streamUrl = streamUrl,
+    localFilePath = localFilePath,
+    estimatedSizeBytes = estimatedSizeBytes,
+    isAvailableOnJellyfin = isAvailableOnJellyfin,
+    isCachedOffline = !localFilePath.isNullOrBlank(),
+    acquisitionState = AcquisitionState.entries.getOrElse(acquisitionState) { AcquisitionState.NOT_REQUESTED }
+)
+
+fun Track.toEntity(existingLocalPath: String? = null): TrackEntity = TrackEntity(
+    id = id,
+    title = title,
+    artist = artist,
+    albumTitle = albumTitle,
+    albumId = albumId,
+    discNumber = discNumber,
+    trackNumber = trackNumber,
+    durationMs = durationMs,
+    coverUrl = coverUrl,
+    streamUrl = streamUrl,
+    estimatedSizeBytes = estimatedSizeBytes,
+    isAvailableOnJellyfin = isAvailableOnJellyfin,
+    acquisitionState = acquisitionState.ordinal,
+    localFilePath = localFilePath ?: existingLocalPath
+)
+
+fun CollectionEntity.toDomain(tracks: List<Track> = emptyList()): MusicCollection = MusicCollection(
+    id = id,
+    kind = if (kind == CollectionKind.PLAYLIST.name) CollectionKind.PLAYLIST else CollectionKind.ALBUM,
+    title = title,
+    subtitle = subtitle,
+    artist = artist,
+    releaseYear = releaseYear,
+    coverUrl = coverUrl,
+    musicBrainzReleaseGroupId = musicBrainzReleaseGroupId,
+    totalTrackCount = totalTrackCount,
+    ownedTrackCount = ownedTrackCount,
+    isPinned = isPinned,
+    isExplicitlyDownloaded = isExplicitlyDownloaded,
+    isAutoCachedOffline = isAutoCachedOffline,
+    lastAccessedEpochMs = lastAccessedEpochMs,
+    tracks = tracks
+)
+
+fun MusicCollection.toEntity(): CollectionEntity = CollectionEntity(
+    id = id,
+    kind = kind.name,
+    title = title,
+    subtitle = subtitle,
+    artist = artist,
+    releaseYear = releaseYear,
+    coverUrl = coverUrl,
+    musicBrainzReleaseGroupId = musicBrainzReleaseGroupId,
+    totalTrackCount = totalTrackCount,
+    ownedTrackCount = ownedTrackCount,
+    isPinned = isPinned,
+    isExplicitlyDownloaded = isExplicitlyDownloaded,
+    isAutoCachedOffline = isAutoCachedOffline,
+    lastAccessedEpochMs = lastAccessedEpochMs
+)
 
 @Database(
     entities = [
@@ -99,16 +222,23 @@ interface PanaDao {
         CollectionEntity::class,
         CollectionTrackCrossRef::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class PanaDatabase : RoomDatabase() {
     abstract fun panaDao(): PanaDao
 
     companion object {
-        fun create(context: Context): PanaDatabase =
-            Room.databaseBuilder(context.applicationContext, PanaDatabase::class.java, "pana.db")
-                .fallbackToDestructiveMigration()
-                .build()
+        @Volatile
+        private var instance: PanaDatabase? = null
+
+        fun getInstance(context: Context): PanaDatabase =
+            instance ?: synchronized(this) {
+                instance ?: Room.databaseBuilder(
+                    context.applicationContext,
+                    PanaDatabase::class.java,
+                    "pana.db"
+                ).fallbackToDestructiveMigration().build().also { instance = it }
+            }
     }
 }

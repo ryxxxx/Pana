@@ -1,0 +1,195 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- App -->
+    <string name="app_name">Pana</string>
+    <string name="share_import_label">Import to Pana</string>
+
+    <!-- Onboarding -->
+    <string name="onboarding_server_title">Server</string>
+    <string name="onboarding_server_placeholder">https://jellyfin.example.com</string>
+    <string name="onboarding_server_recheck">Recheck</string>
+    <string name="onboarding_checking_server">Checking server…</string>
+    <string name="onboarding_enter_url_hint">Enter your Jellyfin URL</string>
+    <string name="onboarding_invalid_jellyfin">Invalid Jellyfin server</string>
+    <string name="onboarding_jellyfin_version">Jellyfin %1$s</string>
+    <string name="onboarding_pana_connect_ok">Pana Connect</string>
+    <string name="onboarding_pana_connect_missing">Pana Connect missing</string>
+    <string name="onboarding_pana_connect_unconfigured">Pana Connect unconfigured</string>
+    <string name="onboarding_quick_connect_ok">Quick Connect</string>
+    <string name="onboarding_password_only">Password only</string>
+    <string name="onboarding_continue">Continue</string>
+    <string name="onboarding_change_server">Change</string>
+    <string name="onboarding_quick_connect_title">Quick Connect</string>
+    <string name="onboarding_waiting_approval">Waiting for approval…</string>
+    <string name="onboarding_signing_in">Signing in…</string>
+    <string name="onboarding_retry_suffix">%1$s • Retry</string>
+    <string name="onboarding_username_placeholder">Username</string>
+    <string name="onboarding_password_placeholder">Password</string>
+    <string name="onboarding_sign_in">Sign In</string>
+    <string name="onboarding_use_password">Use password instead</string>
+    <string name="onboarding_use_quick_connect">Use Quick Connect instead</string>
+
+    <!-- Navigation Tabs -->
+    <string name="tab_home">Home</string>
+    <string name="tab_search">Search</string>
+    <string name="tab_library">Library</string>
+
+    <!-- Home -->
+    <string name="home_loading">Loading library…</string>
+    <string name="home_section_recently_played">Recently Played</string>
+    <string name="home_section_recent_albums">Recent Albums</string>
+    <string name="home_section_recent_playlists">Recent Playlists</string>
+    <string name="home_section_downloaded">Downloaded</string>
+    <string name="home_section_discover_albums">Discover Albums</string>
+    <string name="home_active_requests">%1$d acquiring</string>
+    <string name="badge_request">Request</string>
+
+    <!-- Search -->
+    <string name="search_placeholder">Songs, albums, artists, playlists</string>
+    <string name="search_recent_title">Recent Searches</string>
+    <string name="search_recent_clear">Clear</string>
+    <string name="filter_all">All</string>
+    <string name="filter_songs">Songs</string>
+    <string name="filter_albums">Albums</string>
+    <string name="filter_artists">Artists</string>
+    <string name="filter_playlists">Playlists</string>
+    <string name="filter_downloaded">Downloaded</string>
+    <string name="search_section_artists">Artists</string>
+    <string name="search_section_albums">Albums</string>
+    <string name="search_section_playlists">Playlists</string>
+    <string name="search_section_in_library">In Library</string>
+    <string name="search_section_searching">Searching…</string>
+    <string name="search_section_requestable">Available to Request</string>
+
+    <!-- Album & Playlist Detail -->
+    <string name="detail_tracks_count">%1$d tracks</string>
+    <string name="detail_hide_missing">Hide missing</string>
+    <string name="detail_showing_owned">Owned (%1$d)</string>
+    <string name="detail_play">Play</string>
+    <string name="detail_download">Download</string>
+    <string name="detail_downloaded">Downloaded</string>
+    <string name="detail_cached_progress">%1$d/%2$d cached</string>
+    <string name="detail_loading_tracklist">Loading tracklist…</string>
+    <string name="detail_missing_tracks">%1$d missing tracks</string>
+    <string name="detail_acquiring_tracks">Acquiring %1$d tracks</string>
+    <string name="detail_request_full_album">Request Full Album</string>
+    <string name="detail_opus_badge">Opus 160</string>
+    <string name="detail_track_get">Get</string>
+    <string name="detail_track_queued">Queued</string>
+    <string name="detail_track_searching">Searching…</string>
+    <string name="detail_track_downloading">%1$d%%</string>
+    <string name="detail_track_downloading_active">Downloading…</string>
+    <string name="detail_track_transcoding">Opus…</string>
+    <string name="detail_track_importing">Importing…</string>
+    <string name="detail_options_cd">Options</string>
+
+    <!-- Now Playing & Queue -->
+    <string name="cd_close">Close</string>
+    <string name="cd_play_pause">Play or pause</string>
+    <string name="cd_previous">Previous</string>
+    <string name="cd_next">Next</string>
+    <string name="cd_shuffle">Shuffle</string>
+    <string name="cd_repeat">Repeat</string>
+    <string name="cd_audio_output">Audio output</string>
+    <string name="cd_more_options">More options</string>
+    <string name="cd_drag_reorder">Drag to reorder</string>
+    <string name="cd_move_up">Move up</string>
+    <string name="cd_move_down">Move down</string>
+    <string name="np_queue">Queue</string>
+    <string name="np_up_next">Up Next</string>
+    <string name="np_queue_empty">No upcoming tracks</string>
+
+    <!-- Swipe & Action Sheets -->
+    <string name="action_play">Play</string>
+    <string name="action_play_now">Play Now</string>
+    <string name="action_play_next">Play Next</string>
+    <string name="action_add_to_queue">Add to Queue</string>
+    <string name="action_queue_short">Queue</string>
+    <string name="action_remove">Remove</string>
+    <string name="action_pin">Pin</string>
+    <string name="action_unpin">Unpin</string>
+    <string name="action_pin_to_top">Pin to Top</string>
+    <string name="action_unpin_from_top">Unpin from Top</string>
+    <string name="action_download_offline">Download Offline</string>
+    <string name="action_remove_download">Remove Download</string>
+    <string name="action_request">Request</string>
+    <string name="action_request_song">Request Song via Soulseek</string>
+    <string name="action_request_album">Request Album via Soulseek</string>
+    <string name="action_request_full_album">Request Full Album</string>
+    <string name="action_add_to_playlist">Add to Playlist</string>
+    <string name="action_remove_from_playlist">Remove from Playlist</string>
+    <string name="action_go_to_artist">Go to Artist</string>
+    <string name="action_go_to_album">Go to Album</string>
+
+    <!-- Artist -->
+    <string name="artist_play_all">Play</string>
+    <string name="artist_owned_albums">In Your Library</string>
+    <string name="artist_more_albums">Discoverable Albums</string>
+    <string name="artist_songs_in_library">Songs in Library</string>
+    <string name="artist_songs_requestable">Available to Request</string>
+
+    <!-- Soulseek Activity Sheet -->
+    <string name="activity_title">Soulseek Activity</string>
+    <string name="activity_empty">No recent acquisitions</string>
+    <string name="activity_completed">Imported</string>
+    <string name="activity_failed">Failed</string>
+    <string name="activity_retry">Retry</string>
+
+    <!-- Add to Playlist Sheet -->
+    <string name="playlist_picker_title">Add to Playlist</string>
+    <string name="playlist_picker_new_placeholder">New playlist name</string>
+    <string name="playlist_picker_create">Create</string>
+
+    <!-- Share Import Sheet -->
+    <string name="import_title">Import Playlist</string>
+    <string name="import_url_placeholder">https://open.spotify.com/playlist/…</string>
+    <string name="import_queue_missing">Request missing tracks via Soulseek</string>
+    <string name="import_pin_offline">Download playlist offline</string>
+    <string name="import_cancel">Cancel</string>
+    <string name="import_confirm">Import</string>
+
+    <!-- Settings -->
+    <string name="settings_title">Settings</string>
+    <string name="settings_sign_out">Sign Out</string>
+    <string name="settings_album_accent_title">Album-Art Accent</string>
+    <string name="settings_album_accent_subtitle">Match accent color to playing track</string>
+    <string name="settings_auto_download_title">Auto-Download Music</string>
+    <string name="settings_auto_download_subtitle">Playlists first, then whole albums</string>
+    <string name="settings_storage_limit">Storage Limit</string>
+    <string name="settings_storage_gb">%1$d GB</string>
+    <string name="settings_offline_summary">%1$d tracks cached (%2$s)</string>
+    <string name="settings_syncing_progress">Syncing offline… (%1$d/%2$d)</string>
+    <string name="settings_syncing_generic">Syncing offline…</string>
+    <string name="settings_direct_opus_title">Prefer Direct Play Opus</string>
+    <string name="settings_direct_opus_subtitle">Use server Opus directly without re-encoding</string>
+    <string name="settings_bitrate_label">Target Bitrate</string>
+    <string name="settings_bitrate_kbps">%1$d kbps</string>
+    <string name="settings_wifi_only_title">Wi-Fi Only Downloads</string>
+    <string name="settings_wifi_only_subtitle">Opus %1$d kbps direct</string>
+    <string name="settings_sync_now">Sync Offline Now</string>
+    <string name="settings_activity_title">Soulseek Activity</string>
+    <string name="settings_activity_subtitle_idle">View completed and failed acquisitions</string>
+    <string name="settings_activity_subtitle_active">%1$d active acquisitions</string>
+    <string name="settings_import_url_title">Import External Playlist</string>
+    <string name="settings_import_url_subtitle">Paste a Spotify or Apple Music URL</string>
+
+    <!-- Status & Toast Messages -->
+    <string name="msg_connected">Connected to %1$s</string>
+    <string name="msg_pinned">Pinned \"%1$s\"</string>
+    <string name="msg_unpinned">Unpinned \"%1$s\"</string>
+    <string name="msg_downloaded">Marked \"%1$s\" for offline download</string>
+    <string name="msg_removed_download">Removed offline pin for \"%1$s\"</string>
+    <string name="msg_playing_next">Playing \"%1$s\" next</string>
+    <string name="msg_added_to_queue">Added \"%1$s\" to queue</string>
+    <string name="msg_queued_collection">Queued \"%1$s\"</string>
+    <string name="msg_removed_from_queue">Removed from queue</string>
+    <string name="msg_added_to_playlist">Added to \"%1$s\"</string>
+    <string name="msg_playlist_created">Created playlist \"%1$s\"</string>
+    <string name="msg_removed_from_playlist">Removed \"%1$s\" from playlist</string>
+    <string name="msg_remove_playlist_refresh">Refresh playlist to remove this track</string>
+    <string name="msg_track_queued">Queued \"%1$s\" via Soulseek</string>
+    <string name="msg_album_requested">Requested \"%1$s\" via Soulseek</string>
+    <string name="msg_playlist_imported">Imported \"%1$s\"</string>
+    <string name="msg_offline_sync_started">Offline sync scheduled</string>
+    <string name="msg_new_tracks_ready">New tracks imported on Jellyfin</string>
+</resources>
