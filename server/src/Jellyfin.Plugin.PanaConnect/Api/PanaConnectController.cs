@@ -97,7 +97,13 @@ public sealed class PanaConnectController : ControllerBase
 
         using var upstreamRequest = new HttpRequestMessage(new HttpMethod(Request.Method), targetUri);
 
-        if (Request.ContentLength is > 0 || Request.Headers.ContainsKey("Transfer-Encoding"))
+        var hasBody = Request.ContentLength is > 0
+            || Request.Headers.ContainsKey("Transfer-Encoding")
+            || HttpMethods.IsPost(Request.Method)
+            || HttpMethods.IsPut(Request.Method)
+            || HttpMethods.IsPatch(Request.Method);
+
+        if (hasBody)
         {
             upstreamRequest.Content = new StreamContent(Request.Body);
             if (!string.IsNullOrWhiteSpace(Request.ContentType)
@@ -110,6 +116,8 @@ public sealed class PanaConnectController : ControllerBase
         foreach (var header in Request.Headers)
         {
             if (HopByHopHeaders.Contains(header.Key)
+                || header.Key.Equals("Content-Type", StringComparison.OrdinalIgnoreCase)
+                || header.Key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)
                 || header.Key.Equals("Authorization", StringComparison.OrdinalIgnoreCase)
                 || header.Key.Equals("X-Emby-Token", StringComparison.OrdinalIgnoreCase)
                 || header.Key.StartsWith("X-Pana-", StringComparison.OrdinalIgnoreCase))
