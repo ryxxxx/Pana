@@ -14,6 +14,13 @@ public sealed record SlskdCandidate(
     int Score
 );
 
+public sealed record SlskdAlbumFolder(
+    string Username,
+    string Directory,
+    IReadOnlyList<SlskdCandidate> Files,
+    int FolderScore
+);
+
 /// <summary>
 /// Paced REST client targeting your existing `slskd` container behind `gluetun`
 /// (e.g. http://gluetun:5030). Enforces minimum search spacing to avoid Soulseek drops.
@@ -55,6 +62,73 @@ public sealed class SlskdClient
         int? expectedDurationMs,
         CancellationToken ct = default)
     {
+        var all = await SearchAllScoredCandidatesAsync(query, expectedDurationMs, ct);
+        // Prefer distinct peers so multi-peer fallback tries different users
+        return all
+            .GroupBy(c => c.Username, StringComparer.OrdinalIgnoreCase)
+            .Select(g => g.OrderByDescending(c => c.Score).First())
+            .OrderByDescending(c => c.Score)
+            .Take(10)
+            .ToList();
+    }
+
+    public async Task<IReadOnlyList<SlskdAlbumFolder>> SearchAlbumFoldersAsync(
+        string query,
+        int? expectedTrackCount = null,
+        CancellationToken ct = default)
+    {
+        var all = await SearchAllScoredCandidatesAsync(query, expectedDurationMs: null, ct);
+        return GroupIntoAlbumFolders(all, expectedTrackCount);
+    }
+
+    public static IReadOnlyList<SlskdAlbumFolder> GroupIntoAlbumFolders(
+        IReadOnlyList<SlskdCandidate> candidates,
+        int? expectedTrackCount = null)
+    {
+        if (candidates.Count == 0) return [];
+
+        return candidates
+            .GroupBy(c => (User: c.Username.ToLowerInvariant(), Dir: ExtractParentDirectory(c.Filename)))
+            .Where(g => !string.IsNullOrWhiteSpace(g.Key.Dir))
+            .Select(g =>
+            {
+                var files = g
+                    .GroupBy(f => Path.GetFileName(f.Filename.Replace('\\', '/')), StringComparer.OrdinalIgnoreCase)
+                    .Select(fg => fg.OrderByDescending(x => x.Score).First())
+                    .OrderBy(f => f.Filename, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+
+                var avgQuality = files.Count > 0 ? (int)files.Average(f => f.Score) : 0;
+                var completenessBonus = expectedTrackCount is > 0
+                    ? (files.Count >= expectedTrackCount.Value ? 150 : Math.Min(files.Count * 12, 120))
+                    : Math.Min(files.Count * 15, 160);
+
+                // Avoid tiny 1-file folders when looking for a full album if larger folders exist
+                var multiFileBonus = files.Count >= 3 ? 60 : 0;
+                return new SlskdAlbumFolder(
+                    Username: files[0].Username,
+                    Directory: g.Key.Dir,
+                    Files: files,
+                    FolderScore: avgQuality + completenessBonus + multiFileBonus
+                );
+            })
+            .OrderByDescending(f => f.FolderScore)
+            .Take(5)
+            .ToList();
+    }
+
+    private static string ExtractParentDirectory(string remoteFilename)
+    {
+        var normalized = remoteFilename.Replace('\\', '/');
+        var lastSlash = normalized.LastIndexOf('/');
+        return lastSlash > 0 ? normalized[..lastSlash] : "";
+    }
+
+    private async Task<IReadOnlyList<SlskdCandidate>> SearchAllScoredCandidatesAsync(
+        string query,
+        int? expectedDurationMs,
+        CancellationToken ct = default)
+    {
         if (!IsConfigured) return [];
 
         await _searchPaceLock.WaitAsync(ct);
@@ -87,16 +161,21 @@ public sealed class SlskdClient
             using var postResp = await _http.SendAsync(postReq, ct);
             if (!postResp.IsSuccessStatusCode)
             {
-                _logger.LogWarning("slskd search submit returned {Status} for {Query}", postResp.StatusCode, query);
+                var errBody = await postResp.Content.ReadAsStringAsync(ct);
+                _logger.LogWarning("slskd search submit returned {Status} for {Query}: {Body}", postResp.StatusCode, query, errBody);
                 return [];
             }
         }
 
-        await Task.Delay(TimeSpan.FromMilliseconds(Math.Clamp(_options.SearchWaitMs, 2000, 15000)), ct);
+        await Task.Delay(TimeSpan.FromMilliseconds(Math.Clamp(_options.SearchWaitMs, 100, 15000)), ct);
 
         using var getReq = CreateRequest(HttpMethod.Get, $"/api/v0/searches/{searchId}/responses");
         using var getResp = await _http.SendAsync(getReq, ct);
-        if (!getResp.IsSuccessStatusCode) return [];
+        if (!getResp.IsSuccessStatusCode)
+        {
+            _logger.LogWarning("slskd search responses returned {Status} for {Query}", getResp.StatusCode, query);
+            return [];
+        }
 
         var candidates = new List<SlskdCandidate>();
         using var doc = await JsonDocument.ParseAsync(await getResp.Content.ReadAsStreamAsync(ct), cancellationToken: ct);
@@ -136,7 +215,7 @@ public sealed class SlskdClient
             catch { /* non-fatal */ }
         });
 
-        return candidates.OrderByDescending(c => c.Score).Take(10).ToList();
+        return candidates.OrderByDescending(c => c.Score).ToList();
     }
 
     public async Task<bool> EnqueueDownloadAsync(SlskdCandidate candidate, CancellationToken ct = default)

@@ -31,6 +31,7 @@ data class TrackEntity(
     val streamUrl: String?,
     val estimatedSizeBytes: Long,
     val isAvailableOnJellyfin: Boolean,
+    val isFavorite: Boolean = false,
     val acquisitionState: Int = 0,
     val localFilePath: String? = null
 )
@@ -56,6 +57,8 @@ data class CollectionEntity(
     val totalTrackCount: Int,
     val ownedTrackCount: Int,
     val isPinned: Boolean,
+    val isFavorite: Boolean = false,
+    val isPublic: Boolean = false,
     val isExplicitlyDownloaded: Boolean,
     val isAutoCachedOffline: Boolean,
     val lastAccessedEpochMs: Long
@@ -126,6 +129,15 @@ interface PanaDao {
     @Query("UPDATE collections SET isPinned = :pinned WHERE id = :collectionId")
     suspend fun setCollectionPinned(collectionId: String, pinned: Boolean)
 
+    @Query("UPDATE collections SET isFavorite = :favorite WHERE id = :collectionId")
+    suspend fun setCollectionFavorite(collectionId: String, favorite: Boolean)
+
+    @Query("UPDATE tracks SET isFavorite = :favorite WHERE id = :trackId")
+    suspend fun setTrackFavorite(trackId: String, favorite: Boolean)
+
+    @Query("UPDATE collections SET title = :title, isPublic = :isPublic WHERE id = :collectionId")
+    suspend fun updateCollectionMeta(collectionId: String, title: String, isPublic: Boolean)
+
     @Query("UPDATE collections SET isExplicitlyDownloaded = :downloaded WHERE id = :collectionId")
     suspend fun setCollectionExplicitlyDownloaded(collectionId: String, downloaded: Boolean)
 
@@ -160,6 +172,7 @@ fun TrackEntity.toDomain(): Track = Track(
     estimatedSizeBytes = estimatedSizeBytes,
     isAvailableOnJellyfin = isAvailableOnJellyfin,
     isCachedOffline = !localFilePath.isNullOrBlank(),
+    isFavorite = isFavorite,
     acquisitionState = AcquisitionState.entries.getOrElse(acquisitionState) { AcquisitionState.NOT_REQUESTED }
 )
 
@@ -176,6 +189,7 @@ fun Track.toEntity(existingLocalPath: String? = null): TrackEntity = TrackEntity
     streamUrl = streamUrl,
     estimatedSizeBytes = estimatedSizeBytes,
     isAvailableOnJellyfin = isAvailableOnJellyfin,
+    isFavorite = isFavorite,
     acquisitionState = acquisitionState.ordinal,
     localFilePath = localFilePath ?: existingLocalPath
 )
@@ -192,6 +206,8 @@ fun CollectionEntity.toDomain(tracks: List<Track> = emptyList()): MusicCollectio
     totalTrackCount = totalTrackCount,
     ownedTrackCount = ownedTrackCount,
     isPinned = isPinned,
+    isFavorite = isFavorite,
+    isPublic = isPublic,
     isExplicitlyDownloaded = isExplicitlyDownloaded,
     isAutoCachedOffline = isAutoCachedOffline,
     lastAccessedEpochMs = lastAccessedEpochMs,
@@ -210,6 +226,8 @@ fun MusicCollection.toEntity(): CollectionEntity = CollectionEntity(
     totalTrackCount = totalTrackCount,
     ownedTrackCount = ownedTrackCount,
     isPinned = isPinned,
+    isFavorite = isFavorite,
+    isPublic = isPublic,
     isExplicitlyDownloaded = isExplicitlyDownloaded,
     isAutoCachedOffline = isAutoCachedOffline,
     lastAccessedEpochMs = lastAccessedEpochMs
@@ -222,7 +240,7 @@ fun MusicCollection.toEntity(): CollectionEntity = CollectionEntity(
         CollectionEntity::class,
         CollectionTrackCrossRef::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class PanaDatabase : RoomDatabase() {

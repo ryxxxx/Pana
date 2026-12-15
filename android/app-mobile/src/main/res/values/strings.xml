@@ -53,7 +53,10 @@
     <string name="filter_albums">Albums</string>
     <string name="filter_artists">Artists</string>
     <string name="filter_playlists">Playlists</string>
+    <string name="filter_favourites">Favourites</string>
+    <string name="filter_requested">Requested</string>
     <string name="filter_downloaded">Downloaded</string>
+    <string name="favourites_playlist_title">Favourites</string>
     <string name="search_section_artists">Artists</string>
     <string name="search_section_albums">Albums</string>
     <string name="search_section_playlists">Playlists</string>
@@ -73,7 +76,9 @@
     <string name="detail_loading_tracklist">Loading tracklist…</string>
     <string name="detail_missing_tracks">%1$d missing tracks</string>
     <string name="detail_acquiring_tracks">Acquiring %1$d tracks</string>
-    <string name="detail_request_full_album">Request Full Album</string>
+    <string name="detail_request_full_album">Request Album</string>
+    <string name="detail_requesting_album">Acquiring…</string>
+    <string name="detail_shuffle">Shuffle</string>
     <string name="detail_opus_badge">Opus 160</string>
     <string name="detail_track_get">Get</string>
     <string name="detail_track_queued">Queued</string>
@@ -121,6 +126,17 @@
     <string name="action_remove_from_playlist">Remove from Playlist</string>
     <string name="action_go_to_artist">Go to Artist</string>
     <string name="action_go_to_album">Go to Album</string>
+    <string name="action_favourite">Favourite</string>
+    <string name="action_unfavourite">Remove Favourite</string>
+    <string name="action_edit_playlist">Edit Playlist</string>
+
+    <!-- Edit Playlist Sheet -->
+    <string name="edit_playlist_title">Edit Playlist</string>
+    <string name="edit_playlist_name_placeholder">Playlist name</string>
+    <string name="edit_playlist_change_cover">Change Cover</string>
+    <string name="edit_playlist_public_title">Public Playlist</string>
+    <string name="edit_playlist_public_subtitle">Other users on this server can view and listen</string>
+    <string name="edit_playlist_save">Save</string>
 
     <!-- Artist -->
     <string name="artist_play_all">Play</string>
@@ -154,6 +170,12 @@
     <string name="settings_sign_out">Sign Out</string>
     <string name="settings_album_accent_title">Album-Art Accent</string>
     <string name="settings_album_accent_subtitle">Match accent color to playing track</string>
+    <string name="settings_download_mode_title">Offline Download Mode</string>
+    <string name="settings_mode_favourites">Favourites</string>
+    <string name="settings_mode_everything">Everything</string>
+    <string name="settings_mode_favourites_desc">Always download favourited songs, playlists, and albums</string>
+    <string name="settings_mode_everything_desc">Always download playlists first, then whole albums up to limit</string>
+    <string name="notif_offline_channel">Offline Downloads</string>
     <string name="settings_auto_download_title">Auto-Download Music</string>
     <string name="settings_auto_download_subtitle">Playlists first, then whole albums</string>
     <string name="settings_storage_limit">Storage Limit</string>
@@ -191,6 +213,9 @@
     <string name="msg_track_queued">Queued \"%1$s\" via Soulseek</string>
     <string name="msg_album_requested">Requested \"%1$s\" via Soulseek</string>
     <string name="msg_playlist_imported">Imported \"%1$s\"</string>
+    <string name="msg_playlist_updated">Updated \"%1$s\"</string>
+    <string name="msg_favourited">Favourited \"%1$s\"</string>
+    <string name="msg_unfavourited">Removed \"%1$s\" from favourites</string>
     <string name="msg_offline_sync_started">Offline sync scheduled</string>
     <string name="msg_new_tracks_ready">New tracks imported on Jellyfin</string>
 </resources>

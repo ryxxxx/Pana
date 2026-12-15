@@ -40,6 +40,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.pana.core.model.OfflineAudioConfig
+import app.pana.core.model.OfflineDownloadMode
 import app.pana.mobile.R
 import app.pana.mobile.ui.components.PanaTopHeader
 import app.pana.mobile.ui.theme.LocalPanaColors
@@ -232,45 +233,79 @@ fun SettingsScreen(
                     .padding(horizontal = 20.dp)
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(stringResource(R.string.settings_auto_download_title), color = colors.text, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                            Text(stringResource(R.string.settings_auto_download_subtitle), color = colors.muted, fontSize = 12.sp)
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(stringResource(R.string.settings_download_mode_title), color = colors.text, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            listOf(
+                                OfflineDownloadMode.FAVOURITES_ONLY to stringResource(R.string.settings_mode_favourites),
+                                OfflineDownloadMode.EVERYTHING to stringResource(R.string.settings_mode_everything)
+                            ).forEach { (mode, label) ->
+                                val selected = state.offlineConfig.downloadMode == mode
+                                Surface(
+                                    onClick = {
+                                        onUpdateOfflineConfig {
+                                            it.copy(
+                                                downloadMode = mode,
+                                                autoDownloadUnpinned = mode == OfflineDownloadMode.EVERYTHING
+                                            )
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (selected) colors.accentSoft else colors.bg,
+                                    border = BorderStroke(1.dp, if (selected) colors.accent else colors.border),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Box(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            color = if (selected) colors.accent else colors.muted,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
                         }
-                        Switch(
-                            checked = state.offlineConfig.autoDownloadUnpinned,
-                            onCheckedChange = { enabled -> onUpdateOfflineConfig { it.copy(autoDownloadUnpinned = enabled) } },
-                            colors = SwitchDefaults.colors(checkedThumbColor = colors.accentFg, checkedTrackColor = colors.accent)
-                        )
-                    }
-
-                    HorizontalDivider(color = colors.border, thickness = 1.dp)
-
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text(stringResource(R.string.settings_storage_limit), color = colors.muted, fontSize = 12.sp)
                         Text(
-                            stringResource(R.string.settings_storage_gb, state.offlineConfig.maxUnpinnedStorageGb),
-                            color = colors.accent,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold
+                            text = stringResource(
+                                if (state.offlineConfig.downloadMode == OfflineDownloadMode.EVERYTHING) R.string.settings_mode_everything_desc
+                                else R.string.settings_mode_favourites_desc
+                            ),
+                            color = colors.muted,
+                            fontSize = 12.sp
                         )
                     }
 
-                    Slider(
-                        value = state.offlineConfig.maxUnpinnedStorageGb.toFloat(),
-                        onValueChange = { gb -> onUpdateOfflineConfig { it.copy(maxUnpinnedStorageGb = gb.toInt()) } },
-                        valueRange = 4f..128f,
-                        steps = 30,
-                        colors = SliderDefaults.colors(
-                            thumbColor = colors.accent,
-                            activeTrackColor = colors.accent,
-                            inactiveTrackColor = colors.border
+                    if (state.offlineConfig.downloadMode == OfflineDownloadMode.EVERYTHING) {
+                        HorizontalDivider(color = colors.border, thickness = 1.dp)
+
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text(stringResource(R.string.settings_storage_limit), color = colors.muted, fontSize = 12.sp)
+                            Text(
+                                stringResource(R.string.settings_storage_gb, state.offlineConfig.maxUnpinnedStorageGb),
+                                color = colors.accent,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+
+                        Slider(
+                            value = state.offlineConfig.maxUnpinnedStorageGb.toFloat(),
+                            onValueChange = { gb -> onUpdateOfflineConfig { it.copy(maxUnpinnedStorageGb = gb.toInt()) } },
+                            valueRange = 4f..128f,
+                            steps = 30,
+                            colors = SliderDefaults.colors(
+                                thumbColor = colors.accent,
+                                activeTrackColor = colors.accent,
+                                inactiveTrackColor = colors.border
+                            )
                         )
-                    )
+                    }
 
                     Text(
                         text = stringResource(

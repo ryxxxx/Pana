@@ -1,3 +1,6 @@
+using System.Net;
+using System.Text;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Pana.Contracts;
 using Pana.Server.Configuration;
@@ -133,6 +136,140 @@ public sealed class PanaServerCoreTests
         finally
         {
             if (File.Exists(tempDb)) File.Delete(tempDb);
+        }
+    }
+
+    [Fact]
+    public void SlskdAlbumFolderGrouping_PrefersCompletePeerFolderOverScatteredSingles()
+    {
+        var candidates = new List<SlskdCandidate>
+        {
+            new("peer_single", @"Music/Singles/01 - Track One.flac", 30_000_000, null, 200, 120),
+            new("peer_album", @"Music/Album/01 - Track One.flac", 28_000_000, null, 200, 110),
+            new("peer_album", @"Music/Album/02 - Track Two.flac", 29_000_000, null, 210, 110),
+            new("peer_album", @"Music/Album/03 - Track Three.flac", 27_000_000, null, 195, 110),
+            new("peer_album", @"Music/Album/04 - Track Four.flac", 31_000_000, null, 220, 110)
+        };
+
+        var folders = SlskdClient.GroupIntoAlbumFolders(candidates, expectedTrackCount: 4);
+        Assert.NotEmpty(folders);
+        Assert.Equal("peer_album", folders[0].Username);
+        Assert.Equal(4, folders[0].Files.Count);
+    }
+
+    [Fact]
+    public void PartialAlbumMerge_NeverMatchesSameOwnedTrackToDuplicateDiscSlots()
+    {
+        var canonical = new CachedAlbumRecord(
+            CacheKey: PanaDatabase.BuildAlbumCacheKey("Shellac", "1000 Hurts"),
+            MusicBrainzReleaseGroupId: "rg-1000",
+            MusicBrainzReleaseId: "rel-1000",
+            Title: "1000 Hurts",
+            Artist: "Shellac",
+            ReleaseYear: 2000,
+            CoverUrl: null,
+            Tracks:
+            [
+                new CachedAlbumTrack(1, 1, "Prayer to God", "Shellac", 170000, null, null),
+                new CachedAlbumTrack(2, 1, "Prayer to God", "Shellac", 170000, null, null)
+            ],
+            UpdatedAtUtc: DateTimeOffset.UtcNow
+        );
+
+        var owned = new List<JellyfinOwnedTrack>
+        {
+            new("jf-prayer", "Prayer to God", "Shellac", "1000 Hurts", "jf-alb", 1, 1, 1700000000L, null, "rg-1000")
+        };
+
+        var merged = PartialAlbumService.MergeCanonicalWithOwned("jf-alb", canonical, owned, [], fromCache: true);
+        Assert.Equal(1, merged.OwnedTrackCount);
+        Assert.Single(merged.Tracks, t => t.JellyfinItemId == "jf-prayer");
+    }
+
+    [Fact]
+    public async Task AcquisitionWorker_FallsBackToSecondPeerWhenFirstRejects()
+    {
+        var tempDb = Path.Combine(Path.GetTempPath(), $"pana_acq_{Guid.NewGuid():N}.db");
+        try
+        {
+            var opts = Options.Create(new PanaOptions
+            {
+                Paths = new PathsOptions { DatabasePath = tempDb },
+                Slskd = new SlskdOptions { BaseUrl = "http://slskd.test", ApiKey = "key", SearchWaitMs = 100, SearchMinIntervalMs = 100 },
+                Audio = new AudioOptions { PostProcessEnabled = false }
+            });
+            var db = new PanaDatabase(opts);
+            await db.InitializeAsync();
+
+            var handler = new StubSlskdHandler();
+            var slskd = new SlskdClient(new HttpClient(handler), opts, NullLogger<SlskdClient>.Instance);
+            var transcoder = new AudioTranscoderService(opts, NullLogger<AudioTranscoderService>.Instance);
+            var jf = new StubJellyfinClient();
+            var worker = new AcquisitionWorker(db, slskd, transcoder, jf, opts, NullLogger<AcquisitionWorker>.Instance);
+
+            var dto = await worker.EnqueueTrackAsync(new AcquireTrackRequest("Prayer to God", "Shellac", "1000 Hurts", 170000, null, null, null));
+            await worker.ProcessJobAsync(dto.JobId, CancellationToken.None);
+
+            var finalJob = await db.GetJobAsync(dto.JobId);
+            Assert.NotNull(finalJob);
+            Assert.Equal(AcquisitionState.Completed, finalJob!.State);
+            Assert.Equal(1, jf.RefreshCalls);
+            Assert.Contains("peer_good", handler.EnqueuedUsers);
+        }
+        finally
+        {
+            if (File.Exists(tempDb)) File.Delete(tempDb);
+        }
+    }
+
+    private sealed class StubJellyfinClient : IJellyfinClient
+    {
+        public bool IsConfigured => true;
+        public int RefreshCalls { get; private set; }
+        public Task<IReadOnlyList<JellyfinOwnedTrack>> GetAlbumTracksAsync(string jellyfinAlbumId, CancellationToken ct = default) => Task.FromResult<IReadOnlyList<JellyfinOwnedTrack>>([]);
+        public Task<IReadOnlyList<JellyfinOwnedTrack>> SearchOwnedTracksAsync(string query, CancellationToken ct = default) => Task.FromResult<IReadOnlyList<JellyfinOwnedTrack>>([]);
+        public Task TriggerLibraryRefreshAsync(string? folderPath = null, CancellationToken ct = default) { RefreshCalls++; return Task.CompletedTask; }
+    }
+
+    private sealed class StubSlskdHandler : HttpMessageHandler
+    {
+        public List<string> EnqueuedUsers { get; } = [];
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var path = request.RequestUri?.AbsolutePath ?? "";
+            if (request.Method == HttpMethod.Post && path == "/api/v0/searches")
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}") });
+
+            if (request.Method == HttpMethod.Get && path.EndsWith("/responses"))
+            {
+                const string json = """
+                [
+                  {"username":"peer_bad","hasFreeUploadSlot":true,"uploadSpeed":900000,"files":[{"filename":"Shellac/01 - Prayer to God.flac","size":20000000,"length":170}]},
+                  {"username":"peer_good","hasFreeUploadSlot":true,"uploadSpeed":600000,"files":[{"filename":"Shellac/01 - Prayer to God.flac","size":19000000,"length":170}]}
+                ]
+                """;
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json, Encoding.UTF8, "application/json") });
+            }
+
+            if (request.Method == HttpMethod.Post && path.StartsWith("/api/v0/transfers/downloads/"))
+            {
+                var user = path.Split('/').Last();
+                EnqueuedUsers.Add(user);
+                if (user == "peer_bad")
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadRequest));
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Created));
+            }
+
+            if (request.Method == HttpMethod.Get && path == "/api/v0/transfers/downloads/peer_good")
+            {
+                const string json = """
+                {"directories":[{"files":[{"filename":"Shellac/01 - Prayer to God.flac","state":"Completed, Succeeded","percentComplete":100}]}]}
+                """;
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json, Encoding.UTF8, "application/json") });
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}") });
         }
     }
 }

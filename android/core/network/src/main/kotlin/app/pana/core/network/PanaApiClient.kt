@@ -27,7 +27,65 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.net.URLEncoder
+import java.util.Base64
 import java.util.concurrent.TimeUnit
+
+@Serializable
+internal data class AcquireTrackPayload(
+    val title: String,
+    val artist: String,
+    val albumTitle: String? = null,
+    val durationMs: Int? = null,
+    val musicBrainzRecordingId: String? = null,
+    val musicBrainzReleaseGroupId: String? = null,
+    val isrc: String? = null
+)
+
+@Serializable
+internal data class AcquireAlbumPayload(
+    val albumTitle: String,
+    val artist: String,
+    val musicBrainzReleaseGroupId: String? = null,
+    val jellyfinAlbumId: String? = null,
+    val specificMissingTracks: List<AcquireTrackPayload>? = null
+)
+
+@Serializable
+internal data class PlaybackReportPayload(
+    val ItemId: String,
+    val PositionTicks: Long,
+    val IsPaused: Boolean,
+    val PlayMethod: String = "DirectPlay",
+    val CanSeek: Boolean = true
+)
+
+@Serializable
+internal data class PlaybackStoppedPayload(
+    val ItemId: String,
+    val PositionTicks: Long
+)
+
+@Serializable
+internal data class CreatePlaylistPayload(
+    val Name: String,
+    val UserId: String,
+    val MediaType: String = "Audio",
+    val Ids: List<String> = emptyList(),
+    val IsPublic: Boolean = false
+)
+
+@Serializable
+internal data class UpdatePlaylistPayload(
+    val Name: String,
+    val IsPublic: Boolean
+)
+
+@Serializable
+internal data class ImportPlaylistPayload(
+    val url: String,
+    val queueMissingViaSoulseek: Boolean,
+    val customName: String? = null
+)
 
 data class ServerProbeResult(
     val normalizedUrl: String,
@@ -364,6 +422,7 @@ class PanaApiClient(
                     val trackNum = if (isPlaylist) (idx + 1) else (o.intOrNull("IndexNumber") ?: (idx + 1))
                     val ticks = o.longOrNull("RunTimeTicks") ?: 0L
                     val playlistItemId = o.strOrNull("PlaylistItemId")
+                    val isFav = (o["UserData"] as? JsonObject)?.boolOrFalse("IsFavorite") ?: false
                     Track(
                         id = id,
                         title = title,
@@ -376,6 +435,7 @@ class PanaApiClient(
                         coverUrl = "${session.serverUrl}/Items/$albumId/Images/Primary?maxWidth=500&api_key=${session.accessToken}",
                         streamUrl = buildAudioStreamUrl(session, id),
                         isAvailableOnJellyfin = true,
+                        isFavorite = isFav,
                         playlistItemId = playlistItemId
                     )
                 }
@@ -521,33 +581,69 @@ class PanaApiClient(
 
     suspend fun requestTrackAcquisition(session: JellyfinSession, track: Track): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            @Serializable
-            data class Body(val title: String, val artist: String, val albumTitle: String?, val durationMs: Int?)
-            val payload = json.encodeToString(Body(track.title, track.artist, track.albumTitle, track.durationMs.toInt()))
+            val payload = encodeTrackAcquisitionPayload(track)
             val req = authedRequest(session, "${session.serverUrl}/PanaConnect/acquire/track")
                 .post(payload.toRequestBody(jsonMediaType))
                 .build()
-            httpClient.newCall(req).execute().use { if (!it.isSuccessful) error("Acquire track failed (${it.code})") }
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val detail = resp.body?.string().orEmpty().take(180)
+                    error("Acquire track failed (${resp.code})${if (detail.isNotBlank()) ": $detail" else ""}")
+                }
+            }
         }
     }
 
     suspend fun requestAlbumAcquisition(session: JellyfinSession, album: MusicCollection): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            @Serializable
-            data class Body(
-                val albumTitle: String,
-                val artist: String,
-                val musicBrainzReleaseGroupId: String?,
-                val jellyfinAlbumId: String?
-            )
-            val payload = json.encodeToString(
-                Body(album.title, album.artist.orEmpty(), album.musicBrainzReleaseGroupId, album.id)
-            )
+            val payload = encodeAlbumAcquisitionPayload(album)
             val req = authedRequest(session, "${session.serverUrl}/PanaConnect/acquire/album")
                 .post(payload.toRequestBody(jsonMediaType))
                 .build()
-            httpClient.newCall(req).execute().use { if (!it.isSuccessful) error("Acquire album failed (${it.code})") }
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val detail = resp.body?.string().orEmpty().take(180)
+                    error("Acquire album failed (${resp.code})${if (detail.isNotBlank()) ": $detail" else ""}")
+                }
+            }
         }
+    }
+
+    internal fun encodeTrackAcquisitionPayload(track: Track): String =
+        json.encodeToString(
+            AcquireTrackPayload(
+                title = track.title,
+                artist = track.artist,
+                albumTitle = track.albumTitle.ifBlank { null },
+                durationMs = track.durationMs.takeIf { it > 0L }?.toInt(),
+                musicBrainzRecordingId = track.musicBrainzRecordingId,
+                musicBrainzReleaseGroupId = track.musicBrainzReleaseGroupId
+            )
+        )
+
+    internal fun encodeAlbumAcquisitionPayload(album: MusicCollection): String {
+        val missing = album.tracks
+            .filter { !it.isAvailableOnJellyfin }
+            .takeIf { it.isNotEmpty() && album.ownedTrackCount > 0 }
+            ?.map { t ->
+                AcquireTrackPayload(
+                    title = t.title,
+                    artist = t.artist.ifBlank { album.artist.orEmpty() },
+                    albumTitle = album.title,
+                    durationMs = t.durationMs.takeIf { it > 0L }?.toInt(),
+                    musicBrainzRecordingId = t.musicBrainzRecordingId,
+                    musicBrainzReleaseGroupId = album.musicBrainzReleaseGroupId
+                )
+            }
+        return json.encodeToString(
+            AcquireAlbumPayload(
+                albumTitle = album.title,
+                artist = album.artist.orEmpty(),
+                musicBrainzReleaseGroupId = album.musicBrainzReleaseGroupId,
+                jellyfinAlbumId = album.id.takeUnless { it.startsWith("ext_") },
+                specificMissingTracks = missing
+            )
+        )
     }
 
     suspend fun fetchAcquisitionJobs(session: JellyfinSession): Result<List<AcquisitionJob>> = withContext(Dispatchers.IO) {
@@ -579,15 +675,7 @@ class PanaApiClient(
         isPaused: Boolean = false
     ) = withContext(Dispatchers.IO) {
         runCatching {
-            @Serializable
-            data class Body(
-                val ItemId: String,
-                val PositionTicks: Long,
-                val IsPaused: Boolean,
-                val PlayMethod: String = "DirectPlay",
-                val CanSeek: Boolean = true
-            )
-            val payload = json.encodeToString(Body(itemId, positionMs * 10_000L, isPaused))
+            val payload = json.encodeToString(PlaybackReportPayload(itemId, positionMs * 10_000L, isPaused))
             val req = authedRequest(session, "${session.serverUrl}/Sessions/Playing")
                 .post(payload.toRequestBody(jsonMediaType))
                 .build()
@@ -602,15 +690,7 @@ class PanaApiClient(
         isPaused: Boolean
     ) = withContext(Dispatchers.IO) {
         runCatching {
-            @Serializable
-            data class Body(
-                val ItemId: String,
-                val PositionTicks: Long,
-                val IsPaused: Boolean,
-                val PlayMethod: String = "DirectPlay",
-                val CanSeek: Boolean = true
-            )
-            val payload = json.encodeToString(Body(itemId, positionMs * 10_000L, isPaused))
+            val payload = json.encodeToString(PlaybackReportPayload(itemId, positionMs * 10_000L, isPaused))
             val req = authedRequest(session, "${session.serverUrl}/Sessions/Playing/Progress")
                 .post(payload.toRequestBody(jsonMediaType))
                 .build()
@@ -624,12 +704,7 @@ class PanaApiClient(
         positionMs: Long
     ) = withContext(Dispatchers.IO) {
         runCatching {
-            @Serializable
-            data class Body(
-                val ItemId: String,
-                val PositionTicks: Long
-            )
-            val payload = json.encodeToString(Body(itemId, positionMs * 10_000L))
+            val payload = json.encodeToString(PlaybackStoppedPayload(itemId, positionMs * 10_000L))
             val req = authedRequest(session, "${session.serverUrl}/Sessions/Playing/Stopped")
                 .post(payload.toRequestBody(jsonMediaType))
                 .build()
@@ -637,20 +712,81 @@ class PanaApiClient(
         }
     }
 
+    // -------------------------------------------------------------------------
+    // Jellyfin Favourites (Native UserData.IsFavorite) & Smart Favourites Tracks
+    // -------------------------------------------------------------------------
+
+    suspend fun setFavorite(
+        session: JellyfinSession,
+        itemId: String,
+        favorite: Boolean
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val url = "${session.serverUrl}/Users/${enc(session.userId)}/FavoriteItems/${enc(itemId)}"
+            val builder = authedRequest(session, url)
+            val req = if (favorite) builder.post("".toRequestBody(jsonMediaType)).build()
+            else builder.delete().build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) error("Favorite update failed (${resp.code})")
+            }
+        }
+    }
+
+    suspend fun fetchFavoriteTracks(session: JellyfinSession): Result<List<Track>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val url = "${session.serverUrl}/Users/${enc(session.userId)}/Items?IncludeItemTypes=Audio&Filters=IsFavorite&Recursive=true&Fields=ProviderIds&SortBy=DateCreated&SortOrder=Descending&Limit=500"
+            val req = authedRequest(session, url).get().build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) error("Fetch favorite tracks failed (${resp.code})")
+                val root = json.parseToJsonElement(resp.body?.string().orEmpty()).jsonObject
+                root["Items"]?.jsonArray.orEmpty().mapIndexed { idx, el ->
+                    val o = el.jsonObject
+                    val id = o.strOrNull("Id").orEmpty()
+                    val title = o.strOrNull("Name").orEmpty()
+                    val artist = o["Artists"]?.jsonArray?.firstOrNull()?.jsonPrimitive?.content
+                        ?: o.strOrNull("AlbumArtist").orEmpty()
+                    val albumTitle = o.strOrNull("Album").orEmpty()
+                    val albumId = o.strOrNull("AlbumId") ?: id
+                    val ticks = o.longOrNull("RunTimeTicks") ?: 0L
+                    Track(
+                        id = id,
+                        title = title,
+                        artist = artist,
+                        albumTitle = albumTitle,
+                        albumId = albumId,
+                        discNumber = 1,
+                        trackNumber = idx + 1,
+                        durationMs = ticks / 10_000L,
+                        coverUrl = "${session.serverUrl}/Items/$albumId/Images/Primary?maxWidth=500&api_key=${session.accessToken}",
+                        streamUrl = buildAudioStreamUrl(session, id),
+                        isAvailableOnJellyfin = true,
+                        isFavorite = true
+                    )
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Jellyfin Playlist CRUD (Create, Edit Name/Public, Upload Cover, Items)
+    // -------------------------------------------------------------------------
+
     suspend fun createPlaylist(
         session: JellyfinSession,
         name: String,
-        trackIds: List<String> = emptyList()
+        trackIds: List<String> = emptyList(),
+        isPublic: Boolean = false
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
-            @Serializable
-            data class Body(
-                val Name: String,
-                val UserId: String,
-                val MediaType: String = "Audio",
-                val Ids: List<String> = emptyList()
+            val payload = json.encodeToString(
+                CreatePlaylistPayload(
+                    Name = name.trim(),
+                    UserId = session.userId,
+                    MediaType = "Audio",
+                    Ids = trackIds,
+                    IsPublic = isPublic
+                )
             )
-            val payload = json.encodeToString(Body(name.trim(), session.userId, "Audio", trackIds))
             val req = authedRequest(session, "${session.serverUrl}/Playlists")
                 .post(payload.toRequestBody(jsonMediaType))
                 .build()
@@ -658,6 +794,50 @@ class PanaApiClient(
                 if (!resp.isSuccessful) error("Create playlist failed (${resp.code})")
                 val root = json.parseToJsonElement(resp.body?.string().orEmpty()).jsonObject
                 root.strOrNull("Id") ?: error("Missing created playlist Id")
+            }
+        }
+    }
+
+    suspend fun fetchPlaylistIsPublic(session: JellyfinSession, playlistId: String): Boolean = withContext(Dispatchers.IO) {
+        runCatching {
+            val req = authedRequest(session, "${session.serverUrl}/Playlists/${enc(playlistId)}").get().build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use false
+                val root = json.parseToJsonElement(resp.body?.string().orEmpty()).jsonObject
+                root.boolOrFalse("OpenAccess")
+            }
+        }.getOrDefault(false)
+    }
+
+    suspend fun updatePlaylist(
+        session: JellyfinSession,
+        playlistId: String,
+        name: String,
+        isPublic: Boolean
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = json.encodeToString(UpdatePlaylistPayload(Name = name.trim(), IsPublic = isPublic))
+            val req = authedRequest(session, "${session.serverUrl}/Playlists/${enc(playlistId)}")
+                .post(payload.toRequestBody(jsonMediaType))
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) error("Update playlist failed (${resp.code})")
+            }
+        }
+    }
+
+    suspend fun uploadPlaylistImage(
+        session: JellyfinSession,
+        playlistId: String,
+        jpegBytes: ByteArray
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val base64 = Base64.getEncoder().encodeToString(jpegBytes)
+            val req = authedRequest(session, "${session.serverUrl}/Items/${enc(playlistId)}/Images/Primary")
+                .post(base64.toRequestBody("image/jpeg".toMediaType()))
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) error("Upload cover failed (${resp.code})")
             }
         }
     }
@@ -703,9 +883,7 @@ class PanaApiClient(
         customName: String? = null
     ): Result<ImportedPlaylistPreview> = withContext(Dispatchers.IO) {
         runCatching {
-            @Serializable
-            data class Body(val url: String, val queueMissingViaSoulseek: Boolean, val customName: String?)
-            val payload = json.encodeToString(Body(url, queueMissing, customName))
+            val payload = json.encodeToString(ImportPlaylistPayload(url, queueMissing, customName))
             val req = authedRequest(session, "${session.serverUrl}/PanaConnect/playlists/import")
                 .post(payload.toRequestBody(jsonMediaType))
                 .build()
@@ -811,6 +989,8 @@ class PanaApiClient(
         val count = o.intOrNull("ChildCount") ?: 0
         val year = o.intOrNull("ProductionYear")
         val mbRg = (o["ProviderIds"] as? JsonObject)?.strOrNull("MusicBrainzReleaseGroup")
+        val isFav = (o["UserData"] as? JsonObject)?.boolOrFalse("IsFavorite") ?: false
+        val isPub = o.boolOrFalse("OpenAccess")
         return MusicCollection(
             id = id,
             kind = kind,
@@ -821,7 +1001,9 @@ class PanaApiClient(
             coverUrl = "${session.serverUrl}/Items/$id/Images/Primary?maxWidth=500&api_key=${session.accessToken}",
             musicBrainzReleaseGroupId = mbRg,
             totalTrackCount = count,
-            ownedTrackCount = count
+            ownedTrackCount = count,
+            isFavorite = isFav,
+            isPublic = isPub
         )
     }
 

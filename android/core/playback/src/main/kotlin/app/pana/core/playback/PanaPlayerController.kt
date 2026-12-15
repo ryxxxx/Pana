@@ -167,6 +167,42 @@ class PanaPlayerController(context: Context) {
         applyLoadRequest(mc, request)
     }
 
+    fun playTracksShuffled(tracks: List<Track>) {
+        val playable = tracks.filter { it.isAvailableOnJellyfin || hasLocalFile(it) }
+        if (playable.isEmpty()) return
+
+        originalContextTracks = playable
+        val shuffled = playable.shuffled()
+        val first = shuffled.first()
+        val current = _state.value
+
+        _state.value = current.copy(
+            currentTrack = first,
+            queue = shuffled,
+            currentIndex = 0,
+            isPlaying = true,
+            positionMs = 0L,
+            durationMs = first.durationMs,
+            shuffleEnabled = true
+        )
+
+        val request = PendingLoadRequest(
+            tracks = shuffled,
+            startIndex = 0,
+            startPositionMs = 0L,
+            autoPlay = true,
+            shuffleEnabled = true,
+            repeatMode = current.repeatMode
+        )
+
+        val mc = controller
+        if (mc == null) {
+            pendingPlayRequest = request
+            return
+        }
+        applyLoadRequest(mc, request)
+    }
+
     fun restoreQueue(
         tracks: List<Track>,
         startIndex: Int,

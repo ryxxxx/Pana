@@ -2,10 +2,18 @@ package app.pana.core.model
 
 import kotlinx.serialization.Serializable
 
+const val SMART_FAVOURITES_PLAYLIST_ID = "pana_smart_favourites"
+
 @Serializable
 enum class CollectionKind {
     PLAYLIST,
     ALBUM
+}
+
+@Serializable
+enum class OfflineDownloadMode {
+    EVERYTHING,
+    FAVOURITES_ONLY
 }
 
 @Serializable
@@ -36,6 +44,7 @@ data class Track(
     val estimatedSizeBytes: Long = 4_500_000L, // ~4.5 MB default for Opus 160
     val isAvailableOnJellyfin: Boolean = true,
     val isCachedOffline: Boolean = false,
+    val isFavorite: Boolean = false,
     val acquisitionState: AcquisitionState = if (isAvailableOnJellyfin) AcquisitionState.COMPLETED else AcquisitionState.NOT_REQUESTED,
     val musicBrainzRecordingId: String? = null,
     val musicBrainzReleaseGroupId: String? = null,
@@ -55,6 +64,8 @@ data class MusicCollection(
     val totalTrackCount: Int,
     val ownedTrackCount: Int,
     val isPinned: Boolean = false,
+    val isFavorite: Boolean = false,
+    val isPublic: Boolean = false,
     val isExplicitlyDownloaded: Boolean = false,
     val isAutoCachedOffline: Boolean = false,
     val lastAccessedEpochMs: Long = 0L,
@@ -69,6 +80,7 @@ data class MusicCollection(
 
 @Serializable
 data class OfflineAudioConfig(
+    val downloadMode: OfflineDownloadMode = OfflineDownloadMode.FAVOURITES_ONLY,
     val autoDownloadUnpinned: Boolean = true,
     val maxUnpinnedStorageGb: Int = 24,
     val preferDirectPlayServerOpus: Boolean = true,

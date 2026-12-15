@@ -93,6 +93,13 @@ public sealed class AcquisitionWorker : BackgroundService
     {
         await _db.InitializeAsync(stoppingToken);
 
+        // Resume any pending Queued jobs persisted before container restart
+        var existingJobs = await _db.ListJobsAsync(100, stoppingToken);
+        foreach (var pending in existingJobs.Where(j => j.State == AcquisitionState.Queued).Reverse())
+        {
+            await _queue.Writer.WriteAsync(pending.JobId, stoppingToken);
+        }
+
         await foreach (var jobId in _queue.Reader.ReadAllAsync(stoppingToken))
         {
             try
@@ -111,7 +118,7 @@ public sealed class AcquisitionWorker : BackgroundService
         }
     }
 
-    private async Task ProcessJobAsync(string jobId, CancellationToken ct)
+    internal async Task ProcessJobAsync(string jobId, CancellationToken ct)
     {
         var job = await _db.GetJobAsync(jobId, ct);
         if (job is null) return;
@@ -134,91 +141,85 @@ public sealed class AcquisitionWorker : BackgroundService
             var req = JsonSerializer.Deserialize<AcquireTrackRequest>(job.PayloadJson);
             if (req is null) return;
 
-            var query = $"{req.Artist} {req.Title}";
-            var candidates = await _slskd.SearchAndScoreCandidatesAsync(query, req.DurationMs, ct);
-            if (candidates.Count == 0)
+            var audioSettings = await _db.GetAudioSettingsAsync(_options.Value.Audio, ct);
+            var ok = await AcquireSingleTrackWithFallbackAsync(jobId, req, audioSettings, ct);
+            if (ok)
             {
-                await _db.UpdateJobStateAsync(jobId, AcquisitionState.Failed, 0, "No high-quality Soulseek peers matched", ct: ct);
-                return;
+                await _db.UpdateJobStateAsync(jobId, AcquisitionState.Completed, 100, "Ready on Jellyfin", ct: ct);
             }
-
-            var best = candidates[0];
-            if (!await _slskd.EnqueueDownloadAsync(best, ct))
-            {
-                await _db.UpdateJobStateAsync(jobId, AcquisitionState.Failed, 0, "slskd rejected download enqueue", ct: ct);
-                return;
-            }
-
-            await _db.UpdateJobStateAsync(
-                jobId,
-                AcquisitionState.Downloading,
-                30,
-                $"Downloading from {best.Username}",
-                ct: ct);
-
-            var downloadedOk = await WaitForSlskdCompletionAsync(jobId, best, ct);
-            if (!downloadedOk) return;
-
-            if (_options.Value.Audio.PostProcessEnabled)
-            {
-                var localFile = SlskdClient.LocateDownloadedFile(_options.Value.Paths.SlskdDownloads, best.Filename);
-                if (localFile is null)
-                {
-                    await _db.UpdateJobStateAsync(jobId, AcquisitionState.Failed, 0, "Transfer finished in slskd, but file was not found under /downloads", ct: ct);
-                    return;
-                }
-
-                var audioSettings = await _db.GetAudioSettingsAsync(_options.Value.Audio, ct);
-                await _db.UpdateJobStateAsync(jobId, AcquisitionState.Transcoding, 80, $"Converting to {audioSettings.TargetCodec.ToUpperInvariant()} {audioSettings.TargetBitrateKbps}k", ct: ct);
-
-                var importedPath = await _transcoder.ProcessAndImportAsync(
-                    localFile,
-                    new TrackTagMetadata(
-                        Title: req.Title,
-                        Artist: req.Artist,
-                        Album: req.AlbumTitle ?? "Singles",
-                        DiscNumber: 1,
-                        TrackNumber: 0,
-                        MusicBrainzReleaseGroupId: req.MusicBrainzReleaseGroupId,
-                        MusicBrainzRecordingId: req.MusicBrainzRecordingId),
-                    audioSettings,
-                    ct);
-
-                await _db.UpdateJobStateAsync(jobId, AcquisitionState.Importing, 95, "Scanning new track into Jellyfin", ct: ct);
-                await _jellyfin.TriggerLibraryRefreshAsync(Path.GetDirectoryName(importedPath), ct);
-            }
-            else
-            {
-                await _db.UpdateJobStateAsync(jobId, AcquisitionState.Importing, 95, "External slskd post-script active; notifying Jellyfin", ct: ct);
-                await _jellyfin.TriggerLibraryRefreshAsync(null, ct);
-            }
-
-            await _db.UpdateJobStateAsync(jobId, AcquisitionState.Completed, 100, "Ready on Jellyfin", ct: ct);
         }
         else
         {
             var req = JsonSerializer.Deserialize<AcquireAlbumRequest>(job.PayloadJson);
             if (req is null) return;
 
-            var query = $"{req.Artist} {req.AlbumTitle}";
-            var candidates = await _slskd.SearchAndScoreCandidatesAsync(query, null, ct);
-            if (candidates.Count == 0)
+            var audioSettings = await _db.GetAudioSettingsAsync(_options.Value.Audio, ct);
+
+            // Partial album with explicit missing tracks -> acquire each missing track with 3-peer fallback
+            if (req.SpecificMissingTracks is { Count: > 0 } missingList)
             {
-                await _db.UpdateJobStateAsync(jobId, AcquisitionState.Failed, 0, "No matching album peers found on Soulseek", ct: ct);
+                int succeeded = 0;
+                string? lastDir = null;
+                for (int i = 0; i < missingList.Count; i++)
+                {
+                    var m = missingList[i];
+                    var pct = 15 + (int)(75.0 * i / missingList.Count);
+                    await _db.UpdateJobStateAsync(jobId, AcquisitionState.SearchingPeers, pct, $"Searching ({i + 1}/{missingList.Count}): {m.Title}", ct: ct);
+
+                    var imported = await TryAcquireTrackFileAsync(
+                        jobId,
+                        m with { AlbumTitle = m.AlbumTitle ?? req.AlbumTitle, Artist = string.IsNullOrWhiteSpace(m.Artist) ? req.Artist : m.Artist },
+                        audioSettings,
+                        trackNumber: (uint)(i + 1),
+                        updateFailureOnJob: false,
+                        ct);
+                    if (imported is not null)
+                    {
+                        succeeded++;
+                        lastDir = Path.GetDirectoryName(imported);
+                    }
+                }
+
+                if (succeeded == 0)
+                {
+                    await _db.UpdateJobStateAsync(jobId, AcquisitionState.Failed, 0, "Could not acquire any missing tracks from Soulseek", ct: ct);
+                    return;
+                }
+
+                await _db.UpdateJobStateAsync(jobId, AcquisitionState.Importing, 95, "Scanning new tracks into Jellyfin", ct: ct);
+                await _jellyfin.TriggerLibraryRefreshAsync(lastDir, ct);
+                await _db.UpdateJobStateAsync(jobId, AcquisitionState.Completed, 100, $"Imported {succeeded}/{missingList.Count} missing track(s)", ct: ct);
                 return;
             }
 
-            var topUser = candidates[0].Username;
-            var peerFiles = candidates.Where(c => c.Username == topUser).ToList();
-            var enqueued = new List<SlskdCandidate>();
-            foreach (var file in peerFiles)
+            // Full album request -> group by (Username, Folder) to grab complete album from a single peer, with fallback
+            var query = $"{req.Artist} {req.AlbumTitle}";
+            var folders = await _slskd.SearchAlbumFoldersAsync(query, null, ct);
+            if (folders.Count == 0)
             {
-                if (await _slskd.EnqueueDownloadAsync(file, ct)) enqueued.Add(file);
+                await _db.UpdateJobStateAsync(jobId, AcquisitionState.Failed, 0, "No matching album folders found on Soulseek", ct: ct);
+                return;
             }
 
-            if (enqueued.Count == 0)
+            SlskdAlbumFolder? chosenFolder = null;
+            var enqueued = new List<SlskdCandidate>();
+            foreach (var folder in folders.Take(3))
             {
-                await _db.UpdateJobStateAsync(jobId, AcquisitionState.Failed, 0, "slskd rejected album download enqueue", ct: ct);
+                enqueued.Clear();
+                foreach (var file in folder.Files)
+                {
+                    if (await _slskd.EnqueueDownloadAsync(file, ct)) enqueued.Add(file);
+                }
+                if (enqueued.Count > 0)
+                {
+                    chosenFolder = folder;
+                    break;
+                }
+            }
+
+            if (chosenFolder is null || enqueued.Count == 0)
+            {
+                await _db.UpdateJobStateAsync(jobId, AcquisitionState.Failed, 0, "slskd rejected album download across top 3 peers", ct: ct);
                 return;
             }
 
@@ -226,17 +227,16 @@ public sealed class AcquisitionWorker : BackgroundService
                 jobId,
                 AcquisitionState.Downloading,
                 30,
-                $"Downloading {enqueued.Count} track(s) from {topUser}",
+                $"Downloading {enqueued.Count} track(s) from {chosenFolder.Username}",
                 ct: ct);
 
-            var audioSettings = await _db.GetAudioSettingsAsync(_options.Value.Audio, ct);
             string? lastAlbumDir = null;
             int doneCount = 0;
 
             for (int i = 0; i < enqueued.Count; i++)
             {
                 var cand = enqueued[i];
-                var ok = await WaitForSlskdCompletionAsync(jobId, cand, ct);
+                var ok = await WaitForSlskdCompletionAsync(jobId, cand, updateFailureOnJob: false, ct);
                 if (!ok) continue;
 
                 if (_options.Value.Audio.PostProcessEnabled)
@@ -265,13 +265,108 @@ public sealed class AcquisitionWorker : BackgroundService
                 await _db.UpdateJobStateAsync(jobId, AcquisitionState.Transcoding, pct, $"Imported {doneCount}/{enqueued.Count} tracks", ct: ct);
             }
 
+            if (doneCount == 0)
+            {
+                await _db.UpdateJobStateAsync(jobId, AcquisitionState.Failed, 0, $"Peer {chosenFolder.Username} failed to transfer album tracks", ct: ct);
+                return;
+            }
+
             await _db.UpdateJobStateAsync(jobId, AcquisitionState.Importing, 95, "Scanning album into Jellyfin", ct: ct);
             await _jellyfin.TriggerLibraryRefreshAsync(lastAlbumDir, ct);
             await _db.UpdateJobStateAsync(jobId, AcquisitionState.Completed, 100, $"Imported {doneCount} track(s)", ct: ct);
         }
     }
 
-    private async Task<bool> WaitForSlskdCompletionAsync(string jobId, SlskdCandidate candidate, CancellationToken ct)
+    private async Task<bool> AcquireSingleTrackWithFallbackAsync(
+        string jobId,
+        AcquireTrackRequest req,
+        PanaAudioSettingsDto audioSettings,
+        CancellationToken ct)
+    {
+        var importedPath = await TryAcquireTrackFileAsync(jobId, req, audioSettings, trackNumber: 0, updateFailureOnJob: true, ct);
+        if (importedPath is null) return false;
+
+        await _db.UpdateJobStateAsync(jobId, AcquisitionState.Importing, 95, "Scanning new track into Jellyfin", ct: ct);
+        await _jellyfin.TriggerLibraryRefreshAsync(
+            importedPath == "__external__" ? null : Path.GetDirectoryName(importedPath),
+            ct);
+        return true;
+    }
+
+    private async Task<string?> TryAcquireTrackFileAsync(
+        string jobId,
+        AcquireTrackRequest req,
+        PanaAudioSettingsDto audioSettings,
+        uint trackNumber,
+        bool updateFailureOnJob,
+        CancellationToken ct)
+    {
+        var query = $"{req.Artist} {req.Title}";
+        var candidates = await _slskd.SearchAndScoreCandidatesAsync(query, req.DurationMs, ct);
+        if (candidates.Count == 0)
+        {
+            if (updateFailureOnJob)
+                await _db.UpdateJobStateAsync(jobId, AcquisitionState.Failed, 0, "No high-quality Soulseek peers matched", ct: ct);
+            return null;
+        }
+
+        string lastReason = "All candidate peers failed";
+        foreach (var cand in candidates.Take(3))
+        {
+            if (!await _slskd.EnqueueDownloadAsync(cand, ct))
+            {
+                lastReason = $"Peer {cand.Username} rejected enqueue";
+                continue;
+            }
+
+            await _db.UpdateJobStateAsync(
+                jobId,
+                AcquisitionState.Downloading,
+                30,
+                $"Downloading from {cand.Username}",
+                ct: ct);
+
+            var downloadedOk = await WaitForSlskdCompletionAsync(jobId, cand, updateFailureOnJob: false, ct);
+            if (!downloadedOk)
+            {
+                lastReason = $"Peer {cand.Username} transfer failed";
+                continue;
+            }
+
+            if (!_options.Value.Audio.PostProcessEnabled)
+            {
+                return "__external__";
+            }
+
+            var localFile = SlskdClient.LocateDownloadedFile(_options.Value.Paths.SlskdDownloads, cand.Filename);
+            if (localFile is null)
+            {
+                lastReason = $"File from {cand.Username} not found under /downloads";
+                continue;
+            }
+
+            await _db.UpdateJobStateAsync(jobId, AcquisitionState.Transcoding, 80, $"Converting to {audioSettings.TargetCodec.ToUpperInvariant()} {audioSettings.TargetBitrateKbps}k", ct: ct);
+
+            return await _transcoder.ProcessAndImportAsync(
+                localFile,
+                new TrackTagMetadata(
+                    Title: req.Title,
+                    Artist: req.Artist,
+                    Album: req.AlbumTitle ?? "Singles",
+                    DiscNumber: 1,
+                    TrackNumber: trackNumber,
+                    MusicBrainzReleaseGroupId: req.MusicBrainzReleaseGroupId,
+                    MusicBrainzRecordingId: req.MusicBrainzRecordingId),
+                audioSettings,
+                ct);
+        }
+
+        if (updateFailureOnJob)
+            await _db.UpdateJobStateAsync(jobId, AcquisitionState.Failed, 0, lastReason, ct: ct);
+        return null;
+    }
+
+    private async Task<bool> WaitForSlskdCompletionAsync(string jobId, SlskdCandidate candidate, bool updateFailureOnJob, CancellationToken ct)
     {
         var deadline = DateTimeOffset.UtcNow.AddMinutes(8);
         while (DateTimeOffset.UtcNow < deadline)
@@ -283,7 +378,8 @@ public sealed class AcquisitionWorker : BackgroundService
                 if (progress.IsCompleted) return true;
                 if (progress.IsFailed)
                 {
-                    await _db.UpdateJobStateAsync(jobId, AcquisitionState.Failed, 0, $"slskd transfer failed ({progress.State})", ct: ct);
+                    if (updateFailureOnJob)
+                        await _db.UpdateJobStateAsync(jobId, AcquisitionState.Failed, 0, $"slskd transfer failed ({progress.State})", ct: ct);
                     return false;
                 }
 
@@ -294,7 +390,8 @@ public sealed class AcquisitionWorker : BackgroundService
             await Task.Delay(TimeSpan.FromSeconds(3), ct);
         }
 
-        await _db.UpdateJobStateAsync(jobId, AcquisitionState.Failed, 0, "Timed out waiting for Soulseek peer transfer", ct: ct);
+        if (updateFailureOnJob)
+            await _db.UpdateJobStateAsync(jobId, AcquisitionState.Failed, 0, "Timed out waiting for Soulseek peer transfer", ct: ct);
         return false;
     }
 

@@ -1,10 +1,16 @@
 package app.pana.mobile.offline
 
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.content.Context
+import android.content.pm.ServiceInfo
+import android.os.Build
+import androidx.core.app.NotificationCompat
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
+import androidx.work.ForegroundInfo
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
@@ -18,10 +24,13 @@ import app.pana.core.database.toDomain
 import app.pana.core.database.toEntity
 import app.pana.core.model.JellyfinSession
 import app.pana.core.model.OfflineAudioConfig
+import app.pana.core.model.OfflineDownloadMode
+import app.pana.core.model.SMART_FAVOURITES_PLAYLIST_ID
 import app.pana.core.network.PanaApiClient
 import app.pana.core.offline.AtomicOfflinePlanner
 import app.pana.core.offline.OfflineCollectionUnit
 import app.pana.core.offline.OfflineTrackSize
+import app.pana.mobile.R
 import coil3.SingletonImageLoader
 import coil3.request.CachePolicy
 import coil3.request.ImageRequest
@@ -35,11 +44,10 @@ import java.io.File
 import java.util.concurrent.TimeUnit
 
 /**
- * Background WorkManager sync worker that enforces [AtomicOfflinePlanner]:
- * 1. Ensures track metadata for synced playlists/albums is cached in Room.
- * 2. Computes the exact atomic whole-playlist / whole-album retention plan.
- * 3. Deletes evicted tracks from `{filesDir}/offline_audio/` (preserving shared tracks).
- * 4. Downloads missing retained tracks in Opus (default 160 kbps direct play) atomically.
+ * Background WorkManager sync worker enforcing Pana's 2-mode offline model:
+ * - [OfflineDownloadMode.EVERYTHING]: Favourites pinned first, then whole playlists -> albums up to slider limit.
+ * - [OfflineDownloadMode.FAVOURITES_ONLY]: Downloads only favourited playlists, favourited albums,
+ *   and the Smart Favourites playlist (individually favourited songs).
  */
 class PanaOfflineSyncWorker(
     appContext: Context,
@@ -67,16 +75,23 @@ class PanaOfflineSyncWorker(
         val api = PanaApiClient(http)
 
         val offlineDir = File(applicationContext.filesDir, "offline_audio").apply { mkdirs() }
+        val downloadEverything = config.downloadMode == OfflineDownloadMode.EVERYTHING
 
-        // 1. Ensure collections that are explicitly downloaded or eligible for auto-sync have their tracks hydrated
+        // 1. Hydrate Smart Favourites + any eligible collections whose tracks aren't cached in Room yet
         val collections = dao.getAllCollections()
         val existingTracksById = dao.getAllTracks().associateBy { it.id }.toMutableMap()
 
         for (col in collections) {
-            if (!col.isExplicitlyDownloaded && !config.autoDownloadUnpinned) continue
+            val isFavOrSmart = col.isFavorite || col.id == SMART_FAVOURITES_PLAYLIST_ID
+            if (!isFavOrSmart && !downloadEverything) continue
             val existingForCol = dao.getTracksForCollection(col.id)
             if (existingForCol.isEmpty() && col.ownedTrackCount > 0) {
-                api.fetchJellyfinCollectionTracks(session, col.toDomain()).onSuccess { fetched ->
+                val fetchResult = if (col.id == SMART_FAVOURITES_PLAYLIST_ID) {
+                    api.fetchFavoriteTracks(session)
+                } else {
+                    api.fetchJellyfinCollectionTracks(session, col.toDomain())
+                }
+                fetchResult.onSuccess { fetched ->
                     val entities = fetched.map { t -> t.toEntity(existingTracksById[t.id]?.localFilePath) }
                     dao.upsertTracks(entities)
                     dao.clearCrossRefsForCollection(col.id)
@@ -88,7 +103,7 @@ class PanaOfflineSyncWorker(
             }
         }
 
-        // 2. Build atomic offline units from Room
+        // 2. Build atomic offline units according to the 2-mode download rule
         val crossRefs = dao.getAllCrossRefs().groupBy { it.collectionId }
         val units = collections.map { col ->
             val colTracks = crossRefs[col.id].orEmpty()
@@ -96,10 +111,12 @@ class PanaOfflineSyncWorker(
                 .filter { it.isAvailableOnJellyfin }
                 .map { OfflineTrackSize(it.id, it.estimatedSizeBytes.coerceAtLeast(1_000_000L)) }
 
+            val isPinnedFavourite = col.isFavorite || col.id == SMART_FAVOURITES_PLAYLIST_ID
+
             OfflineCollectionUnit(
                 id = col.id,
                 kind = col.toDomain().kind,
-                isExplicitlyDownloaded = col.isExplicitlyDownloaded,
+                isExplicitlyDownloaded = isPinnedFavourite,
                 lastAccessedEpochMs = col.lastAccessedEpochMs,
                 tracks = colTracks
             )
@@ -113,11 +130,10 @@ class PanaOfflineSyncWorker(
         val plan = AtomicOfflinePlanner.computePlan(
             allCollections = units,
             currentlyOnDiskTrackIds = onDiskIds,
-            autoDownloadUnpinned = config.autoDownloadUnpinned,
+            autoDownloadUnpinned = downloadEverything,
             maxUnpinnedBytes = config.maxUnpinnedStorageGb.toLong() * 1_000_000_000L
         )
 
-        // Persist auto-cached status per collection
         for (col in collections) {
             val isAuto = col.id in plan.autoCachedCollectionIds
             if (col.isAutoCachedOffline != isAuto) {
@@ -134,9 +150,9 @@ class PanaOfflineSyncWorker(
             dao.clearTrackLocalFile(trackId)
         }
 
-        // 4. Pre-warm album cover art into Coil disk cache for offline collections
+        // 4. Pre-warm cover art into Coil disk cache for offline collections
         val retainedCollectionIds = collections
-            .filter { it.isExplicitlyDownloaded || it.id in plan.autoCachedCollectionIds }
+            .filter { it.isFavorite || it.id == SMART_FAVOURITES_PLAYLIST_ID || it.id in plan.autoCachedCollectionIds }
             .map { it.id }
             .toSet()
 
@@ -154,7 +170,7 @@ class PanaOfflineSyncWorker(
             }
         }
 
-        // 5. Download missing retained tracks atomically (.tmp -> .opus) with live progress updates
+        // 5. Download missing retained tracks atomically (.tmp -> .opus) with live progress + notification
         val missingTrackIds = plan.retainedTrackIds.filter { trackId ->
             val entity = existingTracksById[trackId]
             entity != null && (entity.localFilePath.isNullOrBlank() || !File(entity.localFilePath!!).exists())
@@ -163,6 +179,7 @@ class PanaOfflineSyncWorker(
         var completedCount = 0
 
         if (totalToDownload > 0) {
+            runCatching { setForeground(createForegroundInfo(0, totalToDownload, "")) }
             setProgress(
                 workDataOf(
                     KEY_COMPLETED to 0,
@@ -183,6 +200,7 @@ class PanaOfflineSyncWorker(
                     KEY_CURRENT_TITLE to entity.title
                 )
             )
+            runCatching { setForeground(createForegroundInfo(completedCount, totalToDownload, entity.title)) }
 
             val downloadUrl = api.buildAudioStreamUrl(
                 session = session,
@@ -217,6 +235,34 @@ class PanaOfflineSyncWorker(
         Result.success()
     }
 
+    private fun createForegroundInfo(completed: Int, total: Int, currentTitle: String): ForegroundInfo {
+        val nm = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                applicationContext.getString(R.string.notif_offline_channel),
+                NotificationManager.IMPORTANCE_LOW
+            )
+            nm.createNotificationChannel(channel)
+        }
+
+        val title = applicationContext.getString(R.string.settings_syncing_progress, completed, total)
+        val notif = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_pana_notification)
+            .setContentTitle(title)
+            .setContentText(currentTitle)
+            .setProgress(total.coerceAtLeast(1), completed.coerceIn(0, total.coerceAtLeast(1)), total == 0)
+            .setOngoing(true)
+            .setSilent(true)
+            .build()
+
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ForegroundInfo(NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } else {
+            ForegroundInfo(NOTIFICATION_ID, notif)
+        }
+    }
+
     private fun downloadToFile(session: JellyfinSession, url: String, destination: File): Boolean {
         return runCatching {
             val req = Request.Builder()
@@ -242,6 +288,8 @@ class PanaOfflineSyncWorker(
     companion object {
         private const val WORK_NAME = "pana_atomic_offline_sync"
         private const val PERIODIC_WORK_NAME = "pana_periodic_offline_sync"
+        private const val CHANNEL_ID = "pana_offline_sync"
+        private const val NOTIFICATION_ID = 4401
 
         const val KEY_COMPLETED = "completed"
         const val KEY_TOTAL = "total"

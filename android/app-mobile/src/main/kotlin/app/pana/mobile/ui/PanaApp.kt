@@ -53,7 +53,10 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Person
@@ -62,6 +65,7 @@ import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.QueuePlayNext
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
@@ -108,6 +112,8 @@ import app.pana.core.model.AcquisitionJob
 import app.pana.core.model.AcquisitionState
 import app.pana.core.model.CollectionKind
 import app.pana.core.model.MusicCollection
+import app.pana.core.model.OfflineDownloadMode
+import app.pana.core.model.SMART_FAVOURITES_PLAYLIST_ID
 import app.pana.core.model.Track
 import app.pana.mobile.R
 import app.pana.mobile.ui.components.PanaActionSheet
@@ -166,6 +172,7 @@ fun PanaApp(viewModel: PanaViewModel) {
         }
 
         val canHandleBack = activeActionMenu != null ||
+            state.playlistPendingEdit != null ||
             state.trackPendingPlaylistAdd != null ||
             state.showActivitySheet ||
             state.incomingShareUrl != null ||
@@ -175,6 +182,7 @@ fun PanaApp(viewModel: PanaViewModel) {
         BackHandler(enabled = canHandleBack) {
             when {
                 activeActionMenu != null -> activeActionMenu = null
+                state.playlistPendingEdit != null -> viewModel.dismissEditPlaylistSheet()
                 state.trackPendingPlaylistAdd != null -> viewModel.dismissAddToPlaylistSheet()
                 state.showActivitySheet -> viewModel.openActivitySheet(false)
                 state.incomingShareUrl != null -> viewModel.dismissShareImport()
@@ -185,6 +193,7 @@ fun PanaApp(viewModel: PanaViewModel) {
 
         val ctx = LocalContext.current
         val openCollectionMenu: (MusicCollection) -> Unit = { col ->
+            val isSmartFav = col.id == SMART_FAVOURITES_PLAYLIST_ID
             activeActionMenu = RowActionMenu(
                 title = col.title,
                 subtitle = col.subtitle,
@@ -193,18 +202,29 @@ fun PanaApp(viewModel: PanaViewModel) {
                     if (col.ownedTrackCount > 0) {
                         add(SheetActionItem(ctx.getString(R.string.action_play), Icons.Rounded.PlayArrow, highlight = true) { viewModel.playCollection(col) })
                         add(SheetActionItem(ctx.getString(R.string.action_add_to_queue), Icons.AutoMirrored.Rounded.PlaylistAdd) { viewModel.enqueueCollection(col) })
-                        add(
-                            SheetActionItem(
-                                label = ctx.getString(if (col.isPinned) R.string.action_unpin_from_top else R.string.action_pin_to_top),
-                                icon = Icons.Rounded.PushPin
-                            ) { viewModel.togglePinCollection(col.id) }
-                        )
-                        add(
-                            SheetActionItem(
-                                label = ctx.getString(if (col.isExplicitlyDownloaded) R.string.action_remove_download else R.string.action_download_offline),
-                                icon = if (col.isExplicitlyDownloaded) Icons.Rounded.CloudDone else Icons.Rounded.Download
-                            ) { viewModel.toggleExplicitCollectionDownload(col.id) }
-                        )
+                        if (!isSmartFav) {
+                            add(
+                                SheetActionItem(
+                                    label = ctx.getString(if (col.isFavorite) R.string.action_unfavourite else R.string.action_favourite),
+                                    icon = if (col.isFavorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                                    highlight = col.isFavorite
+                                ) { viewModel.toggleFavoriteCollection(col.id) }
+                            )
+                            add(
+                                SheetActionItem(
+                                    label = ctx.getString(if (col.isPinned) R.string.action_unpin_from_top else R.string.action_pin_to_top),
+                                    icon = Icons.Rounded.PushPin
+                                ) { viewModel.togglePinCollection(col.id) }
+                            )
+                        }
+                        if (col.kind == CollectionKind.PLAYLIST && !isSmartFav && !col.id.startsWith("imp_")) {
+                            add(
+                                SheetActionItem(
+                                    label = ctx.getString(R.string.action_edit_playlist),
+                                    icon = Icons.Rounded.Edit
+                                ) { viewModel.openEditPlaylistSheet(col) }
+                            )
+                        }
                     }
                     if (!col.artist.isNullOrBlank()) {
                         add(SheetActionItem(ctx.getString(R.string.action_go_to_artist), Icons.Rounded.Person) { viewModel.openArtist(col.artist!!) })
@@ -232,8 +252,15 @@ fun PanaApp(viewModel: PanaViewModel) {
                         add(SheetActionItem(ctx.getString(R.string.action_play_now), Icons.Rounded.PlayArrow, highlight = true) { viewModel.playSingleTrack(track) })
                         add(SheetActionItem(ctx.getString(R.string.action_play_next), Icons.Rounded.QueuePlayNext) { viewModel.playTrackNext(track) })
                         add(SheetActionItem(ctx.getString(R.string.action_add_to_queue), Icons.AutoMirrored.Rounded.PlaylistAdd) { viewModel.addTrackToQueue(track) })
+                        add(
+                            SheetActionItem(
+                                label = ctx.getString(if (track.isFavorite) R.string.action_unfavourite else R.string.action_favourite),
+                                icon = if (track.isFavorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                                highlight = track.isFavorite
+                            ) { viewModel.toggleFavoriteTrack(track) }
+                        )
                         add(SheetActionItem(ctx.getString(R.string.action_add_to_playlist), Icons.AutoMirrored.Rounded.QueueMusic) { viewModel.openAddToPlaylistSheet(track) })
-                        if (parentCollection?.kind == CollectionKind.PLAYLIST && !parentCollection.id.startsWith("imp_") && !track.playlistItemId.isNullOrBlank()) {
+                        if (parentCollection?.kind == CollectionKind.PLAYLIST && parentCollection.id != SMART_FAVOURITES_PLAYLIST_ID && !parentCollection.id.startsWith("imp_") && !track.playlistItemId.isNullOrBlank()) {
                             add(SheetActionItem(ctx.getString(R.string.action_remove_from_playlist), Icons.Rounded.DeleteOutline) {
                                 viewModel.removeTrackFromPlaylist(parentCollection.id, track)
                             })
@@ -284,7 +311,8 @@ fun PanaApp(viewModel: PanaViewModel) {
                 val hasOverlayOpen = activeCollection != null || activeArtist != null || state.showSettings
                 val saveableHolder = rememberSaveableStateHolder()
                 val navBottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-                val listBottomPadding = (if (state.playback.currentTrack != null) 216.dp else 132.dp) + navBottomInset
+                // Fine-tuned clearance: floating capsule + mini-player + crisp 18dp breathing space
+                val listBottomPadding = (if (state.playback.currentTrack != null) 148.dp else 88.dp) + navBottomInset
 
                 // Z-Zoom parent depth response while Detail or Settings is open
                 val parentScale by animateFloatAsState(
@@ -363,6 +391,8 @@ fun PanaApp(viewModel: PanaViewModel) {
                                         onOpenSettings = { viewModel.openSettings(true) },
                                         onEnqueueCollection = viewModel::enqueueCollection,
                                         onTogglePinCollection = viewModel::togglePinCollection,
+                                        onRefreshRequests = viewModel::refreshAcquisitionJobs,
+                                        onRetryJob = viewModel::retryFailedJob,
                                         onLongPressCollection = openCollectionMenu
                                     )
                                 }
@@ -424,17 +454,18 @@ fun PanaApp(viewModel: PanaViewModel) {
                                 currentTrackId = state.playback.currentTrack?.id,
                                 activeJobs = state.activeJobs,
                                 cachedCount = state.cachedTrackCountByCollection[colToShow.id] ?: 0,
+                                downloadMode = state.offlineConfig.downloadMode,
+                                isOfflineSyncRunning = state.isOfflineSyncRunning,
                                 isLoadingRemoteAlbum = state.isLoadingRemoteAlbum && colToShow.id == state.previewRemoteAlbum?.id,
                                 bottomPadding = listBottomPadding,
-                                hideUnavailable = state.hideUnavailableTracks,
-                                onToggleHideUnavailable = viewModel::toggleHideUnavailable,
                                 onOpenMenu = { openCollectionMenu(colToShow) },
                                 onOpenArtist = { artist -> viewModel.openArtist(artist) },
                                 onPlayCollection = { viewModel.playCollection(colToShow) },
+                                onPlayShuffled = { viewModel.playCollectionShuffled(colToShow) },
                                 onPlayTrack = { track -> viewModel.playCollection(colToShow, track.id) },
                                 onPlayNext = viewModel::playTrackNext,
                                 onAddToQueue = viewModel::addTrackToQueue,
-                                onToggleExplicitDownload = { viewModel.toggleExplicitCollectionDownload(colToShow.id) },
+                                onDownloadAction = { viewModel.toggleExplicitCollectionDownload(colToShow.id) },
                                 onRequestFullAlbum = { viewModel.requestFullAlbum(colToShow) },
                                 onRequestSingleTrack = viewModel::requestMissingTrack,
                                 onLongPressTrack = { track -> openTrackMenu(track, colToShow) }
@@ -561,6 +592,15 @@ fun PanaApp(viewModel: PanaViewModel) {
                     onDismiss = viewModel::dismissAddToPlaylistSheet,
                     onSelectPlaylist = viewModel::addTrackToExistingPlaylist,
                     onCreatePlaylist = viewModel::createPlaylistAndAddTrack
+                )
+            }
+
+            // Edit Playlist Sheet (Name, Cover Thumbnail, Public/Private)
+            Box(modifier = Modifier.fillMaxSize().zIndex(6.8f)) {
+                EditPlaylistSheet(
+                    playlist = state.playlistPendingEdit,
+                    onDismiss = viewModel::dismissEditPlaylistSheet,
+                    onSave = viewModel::savePlaylistEdits
                 )
             }
 
@@ -1464,6 +1504,8 @@ private fun LibraryScreen(
     onOpenSettings: () -> Unit,
     onEnqueueCollection: (MusicCollection) -> Unit,
     onTogglePinCollection: (String) -> Unit,
+    onRefreshRequests: () -> Unit,
+    onRetryJob: (AcquisitionJob) -> Unit,
     onLongPressCollection: (MusicCollection) -> Unit
 ) {
     val colors = LocalPanaColors.current
@@ -1476,17 +1518,21 @@ private fun LibraryScreen(
             when (filter) {
                 "playlists" -> col.kind == CollectionKind.PLAYLIST
                 "albums" -> col.kind == CollectionKind.ALBUM
-                "downloaded" -> col.isExplicitlyDownloaded
+                "favourites" -> col.isFavorite || col.id == SMART_FAVOURITES_PLAYLIST_ID
                 else -> true
             }
         }
-        .sortedByDescending { it.isPinned }
+        .sortedWith(
+            compareByDescending<MusicCollection> { it.id == SMART_FAVOURITES_PLAYLIST_ID }
+                .thenByDescending { it.isPinned }
+        )
 
     val libraryChips = listOf(
         "all" to stringResource(R.string.filter_all),
         "playlists" to stringResource(R.string.filter_playlists),
         "albums" to stringResource(R.string.filter_albums),
-        "downloaded" to stringResource(R.string.filter_downloaded)
+        "favourites" to stringResource(R.string.filter_favourites),
+        "requested" to stringResource(R.string.filter_requested)
     )
 
     LazyColumn(
@@ -1519,75 +1565,31 @@ private fun LibraryScreen(
             ) {
                 items(libraryChips) { (chipKey, chipLabel) ->
                     val selected = filter == chipKey
+                    val badgeCount = if (chipKey == "requested") state.activeJobs.size else 0
                     Surface(
-                        onClick = { filter = chipKey },
+                        onClick = {
+                            filter = chipKey
+                            if (chipKey == "requested") onRefreshRequests()
+                        },
                         shape = CircleShape,
                         color = if (selected) colors.accentSoft else colors.surface,
                         border = BorderStroke(1.dp, if (selected) colors.accent else colors.border)
                     ) {
-                        Text(
-                            text = chipLabel,
-                            color = if (selected) colors.accent else colors.muted,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
-                        )
-                    }
-                }
-            }
-            Spacer(Modifier.height(12.dp))
-        }
-
-        itemsIndexed(filtered, key = { idx, col -> "lib_${idx}_${col.id}" }) { _, item ->
-            PanaInteractiveRow(
-                onClick = { onOpenCollection(item.id) },
-                onLongClick = { onLongPressCollection(item) },
-                swipeRight = SwipeActionSpec(stringResource(R.string.action_queue_short), Icons.AutoMirrored.Rounded.PlaylistAdd, true) { onEnqueueCollection(item) },
-                swipeLeft = SwipeActionSpec(
-                    label = stringResource(if (item.isPinned) R.string.action_unpin else R.string.action_pin),
-                    icon = Icons.Rounded.PushPin,
-                    tintAccent = false
-                ) { onTogglePinCollection(item.id) }
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                        PanaArtwork(coverUrl = item.coverUrl, size = 48.dp, cornerRadius = 10.dp)
-                        Spacer(Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(item.title, color = colors.text, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(item.subtitle, color = colors.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                    }
-                    val cachedCount = state.cachedTrackCountByCollection[item.id] ?: 0
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        if (item.isPinned) {
-                            Icon(
-                                imageVector = Icons.Rounded.PushPin,
-                                contentDescription = stringResource(R.string.action_pin),
-                                tint = colors.accent,
-                                modifier = Modifier.size(15.dp)
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = chipLabel,
+                                color = if (selected) colors.accent else colors.muted,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium
                             )
-                        }
-                        if (item.isExplicitlyDownloaded || item.isAutoCachedOffline) {
-                            if (item.ownedTrackCount > 0 && cachedCount < item.ownedTrackCount) {
-                                Text(
-                                    text = "$cachedCount/${item.ownedTrackCount}",
-                                    color = colors.muted,
-                                    fontSize = 11.sp
-                                )
-                            } else {
+                            if (badgeCount > 0) {
                                 Box(
                                     modifier = Modifier
-                                        .size(7.dp)
+                                        .size(6.dp)
                                         .clip(CircleShape)
                                         .background(colors.accent)
                                 )
@@ -1596,13 +1598,138 @@ private fun LibraryScreen(
                     }
                 }
             }
-            HorizontalDivider(color = colors.border, thickness = 1.dp, modifier = Modifier.padding(horizontal = 20.dp))
+            Spacer(Modifier.height(12.dp))
+        }
+
+        if (filter == "requested") {
+            if (state.allJobs.isEmpty()) {
+                item {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp, vertical = 48.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(stringResource(R.string.activity_empty), color = colors.muted, fontSize = 13.sp)
+                    }
+                }
+            } else {
+                itemsIndexed(state.allJobs, key = { idx, job -> "req_${idx}_${job.jobId}" }) { _, job ->
+                    AcquisitionJobRow(
+                        job = job,
+                        onRetryJob = onRetryJob,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp)
+                    )
+                    HorizontalDivider(color = colors.border, thickness = 1.dp, modifier = Modifier.padding(horizontal = 20.dp))
+                }
+            }
+        } else {
+            itemsIndexed(filtered, key = { idx, col -> "lib_${idx}_${col.id}" }) { _, item ->
+                val isSmartFav = item.id == SMART_FAVOURITES_PLAYLIST_ID
+                val shouldBeOffline = item.isFavorite || isSmartFav || item.isAutoCachedOffline
+                val cachedCount = state.cachedTrackCountByCollection[item.id] ?: 0
+
+                PanaInteractiveRow(
+                    onClick = { onOpenCollection(item.id) },
+                    onLongClick = { onLongPressCollection(item) },
+                    swipeRight = SwipeActionSpec(stringResource(R.string.action_queue_short), Icons.AutoMirrored.Rounded.PlaylistAdd, true) { onEnqueueCollection(item) },
+                    swipeLeft = if (!isSmartFav) {
+                        SwipeActionSpec(
+                            label = stringResource(if (item.isPinned) R.string.action_unpin else R.string.action_pin),
+                            icon = Icons.Rounded.PushPin,
+                            tintAccent = false
+                        ) { onTogglePinCollection(item.id) }
+                    } else null
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                            if (isSmartFav) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(colors.accentSoft)
+                                        .border(1.dp, colors.accent.copy(alpha = 0.45f), RoundedCornerShape(10.dp)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(Icons.Rounded.Favorite, contentDescription = null, tint = colors.accent, modifier = Modifier.size(22.dp))
+                                }
+                            } else {
+                                PanaArtwork(coverUrl = item.coverUrl, size = 48.dp, cornerRadius = 10.dp)
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(item.title, color = colors.text, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(item.subtitle, color = colors.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            if (item.isFavorite && !isSmartFav) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Favorite,
+                                    contentDescription = null,
+                                    tint = colors.accent.copy(alpha = 0.85f),
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
+                            if (item.isPinned && !isSmartFav) {
+                                Icon(
+                                    imageVector = Icons.Rounded.PushPin,
+                                    contentDescription = stringResource(R.string.action_pin),
+                                    tint = colors.muted,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
+                            if (shouldBeOffline && item.ownedTrackCount > 0) {
+                                if (cachedCount < item.ownedTrackCount) {
+                                    val frac = (cachedCount.toFloat() / item.ownedTrackCount.toFloat()).coerceIn(0f, 1f)
+                                    if (cachedCount == 0 && state.isOfflineSyncRunning) {
+                                        CircularProgressIndicator(
+                                            color = colors.accent,
+                                            trackColor = colors.border,
+                                            strokeWidth = 2.dp,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    } else {
+                                        CircularProgressIndicator(
+                                            progress = { frac },
+                                            color = colors.accent,
+                                            trackColor = colors.border,
+                                            strokeWidth = 2.dp,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                } else {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(7.dp)
+                                            .clip(CircleShape)
+                                            .background(colors.accent)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                HorizontalDivider(color = colors.border, thickness = 1.dp, modifier = Modifier.padding(horizontal = 20.dp))
+            }
         }
     }
 }
 
 // =============================================================================
-// Partial Album / Playlist Detail Screen — Interactive Swipe & Long-Press Rows
+// Partial Album / Playlist Detail Screen — Simplified Action Bar & Disc Headers
 // =============================================================================
 
 @Composable
@@ -1611,29 +1738,36 @@ private fun PartialAlbumScreen(
     currentTrackId: String?,
     activeJobs: List<AcquisitionJob>,
     cachedCount: Int,
+    downloadMode: OfflineDownloadMode,
+    isOfflineSyncRunning: Boolean,
     isLoadingRemoteAlbum: Boolean,
     bottomPadding: Dp,
-    hideUnavailable: Boolean,
-    onToggleHideUnavailable: () -> Unit,
     onOpenMenu: () -> Unit,
     onOpenArtist: (String) -> Unit,
     onPlayCollection: () -> Unit,
+    onPlayShuffled: () -> Unit,
     onPlayTrack: (Track) -> Unit,
     onPlayNext: (Track) -> Unit,
     onAddToQueue: (Track) -> Unit,
-    onToggleExplicitDownload: () -> Unit,
+    onDownloadAction: () -> Unit,
     onRequestFullAlbum: () -> Unit,
     onRequestSingleTrack: (Track) -> Unit,
     onLongPressTrack: (Track) -> Unit
 ) {
     val colors = LocalPanaColors.current
     val isPlaylist = collection.kind == CollectionKind.PLAYLIST
-    val baseTracks = if (hideUnavailable) collection.tracks.filter { it.isAvailableOnJellyfin } else collection.tracks
-    val tracks = if (isPlaylist) baseTracks else baseTracks.sortedWith(compareBy<Track> { it.discNumber }.thenBy { it.trackNumber })
+    val isSmartFav = collection.id == SMART_FAVOURITES_PLAYLIST_ID
+    val tracks = if (isPlaylist) collection.tracks else collection.tracks.sortedWith(compareBy<Track> { it.discNumber }.thenBy { it.trackNumber })
     val hasMultipleDiscs = !isPlaylist && tracks.map { it.discNumber }.distinct().size > 1
     val missingTracks = collection.tracks.filter { !it.isAvailableOnJellyfin }
     val allMissingQueued = missingTracks.isNotEmpty() && missingTracks.all { it.acquisitionState != AcquisitionState.NOT_REQUESTED }
     val isRemoteOnly = collection.ownedTrackCount == 0
+    val hasMissingTracks = !isPlaylist && (collection.missingTrackCount > 0 || isRemoteOnly)
+
+    val isScheduledOffline = collection.isFavorite || isSmartFav || downloadMode == OfflineDownloadMode.EVERYTHING
+    val isFullyCached = collection.ownedTrackCount > 0 && cachedCount >= collection.ownedTrackCount
+    val isCachingInProgress = isScheduledOffline && collection.ownedTrackCount > 0 && !isFullyCached
+    val cacheFraction = if (collection.ownedTrackCount > 0) (cachedCount.toFloat() / collection.ownedTrackCount.toFloat()).coerceIn(0f, 1f) else 0f
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -1647,7 +1781,20 @@ private fun PartialAlbumScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                        PanaArtwork(coverUrl = collection.coverUrl, size = 88.dp, cornerRadius = 12.dp)
+                        if (isSmartFav) {
+                            Box(
+                                modifier = Modifier
+                                    .size(88.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(colors.accentSoft)
+                                    .border(1.dp, colors.accent.copy(alpha = 0.45f), RoundedCornerShape(12.dp)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(Icons.Rounded.Favorite, contentDescription = null, tint = colors.accent, modifier = Modifier.size(36.dp))
+                            }
+                        } else {
+                            PanaArtwork(coverUrl = collection.coverUrl, size = 88.dp, cornerRadius = 12.dp)
+                        }
                         Spacer(Modifier.width(16.dp))
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(collection.title, color = colors.text, fontSize = 19.sp, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -1670,7 +1817,6 @@ private fun PartialAlbumScreen(
                             )
                         }
                     }
-                    // Three-dot menu at top right of Album & Playlist view
                     IconButton(onClick = onOpenMenu) {
                         Icon(
                             imageVector = Icons.Rounded.MoreVert,
@@ -1681,92 +1827,127 @@ private fun PartialAlbumScreen(
                     }
                 }
 
-                if (collection.missingTrackCount > 0 && !isRemoteOnly) {
-                    Spacer(Modifier.height(10.dp))
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                        Surface(
-                            onClick = onToggleHideUnavailable,
-                            shape = CircleShape,
-                            color = colors.surface,
-                            border = BorderStroke(1.dp, colors.border)
-                        ) {
-                            Text(
-                                text = if (hideUnavailable) stringResource(R.string.detail_showing_owned, collection.ownedTrackCount) else stringResource(R.string.detail_hide_missing),
-                                color = colors.muted,
-                                fontSize = 12.sp,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                            )
-                        }
-                    }
-                }
+                Spacer(Modifier.height(18.dp))
 
-                Spacer(Modifier.height(16.dp))
-
-                if (!isRemoteOnly) {
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Button(
-                            onClick = onPlayCollection,
-                            shape = RoundedCornerShape(12.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.accentFg),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text(stringResource(R.string.detail_play), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                        }
-                        OutlinedButton(
-                            onClick = onToggleExplicitDownload,
-                            shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.dp, colors.border),
-                            colors = ButtonDefaults.outlinedButtonColors(containerColor = colors.surface, contentColor = colors.text),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(
-                                if (collection.isExplicitlyDownloaded) Icons.Rounded.CloudDone else Icons.Rounded.Download,
-                                contentDescription = null,
-                                tint = if (collection.isExplicitlyDownloaded) colors.accent else colors.muted,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            val dlLabel = when {
-                                collection.isExplicitlyDownloaded && collection.ownedTrackCount > 0 && cachedCount < collection.ownedTrackCount ->
-                                    stringResource(R.string.detail_cached_progress, cachedCount, collection.ownedTrackCount)
-                                collection.isExplicitlyDownloaded -> stringResource(R.string.detail_downloaded)
-                                else -> stringResource(R.string.detail_download)
-                            }
-                            Text(dlLabel, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                    }
-                }
-
-                if (collection.missingTrackCount > 0 || isRemoteOnly) {
-                    Spacer(Modifier.height(10.dp))
-                    val missingNum = maxOf(collection.missingTrackCount, missingTracks.size)
-                    Surface(
-                        onClick = { if (!allMissingQueued) onRequestFullAlbum() },
-                        shape = RoundedCornerShape(12.dp),
-                        color = if (allMissingQueued) colors.accentSoft else colors.surface,
-                        border = BorderStroke(1.dp, if (allMissingQueued) colors.accent else colors.border),
-                        modifier = Modifier.fillMaxWidth()
+                // Simplified Action Row:
+                // Left: Big Play icon (+ slightly smaller Shuffle on playlists)
+                // Right: Small Download icon with circular progress ring — OR 'Request Album' when tracks are missing
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = if (allMissingQueued) stringResource(R.string.detail_acquiring_tracks, missingNum)
-                                else stringResource(R.string.detail_missing_tracks, missingNum),
-                                color = if (allMissingQueued) colors.accent else colors.muted,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium
-                            )
-                            Text(
-                                text = stringResource(if (allMissingQueued) R.string.detail_opus_badge else R.string.detail_request_full_album),
+                        if (!isRemoteOnly) {
+                            Surface(
+                                onClick = onPlayCollection,
+                                shape = CircleShape,
                                 color = colors.accent,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
+                                modifier = Modifier.size(52.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.PlayArrow,
+                                        contentDescription = stringResource(R.string.detail_play),
+                                        tint = colors.accentFg,
+                                        modifier = Modifier.size(30.dp)
+                                    )
+                                }
+                            }
+                            if (isPlaylist) {
+                                Surface(
+                                    onClick = onPlayShuffled,
+                                    shape = CircleShape,
+                                    color = colors.surface,
+                                    border = BorderStroke(1.dp, colors.border),
+                                    modifier = Modifier.size(44.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Shuffle,
+                                            contentDescription = stringResource(R.string.detail_shuffle),
+                                            tint = colors.text,
+                                            modifier = Modifier.size(21.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (hasMissingTracks) {
+                        Surface(
+                            onClick = { if (!allMissingQueued) onRequestFullAlbum() },
+                            shape = CircleShape,
+                            color = if (allMissingQueued) colors.accentSoft else colors.surface,
+                            border = BorderStroke(1.dp, if (allMissingQueued) colors.accent else colors.border)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Download,
+                                    contentDescription = null,
+                                    tint = colors.accent,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = stringResource(if (allMissingQueued) R.string.detail_requesting_album else R.string.detail_request_full_album),
+                                    color = colors.accent,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    } else {
+                        // Compact Download / Favourite status icon with circular progress ring
+                        Box(
+                            modifier = Modifier.size(44.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Surface(
+                                onClick = onDownloadAction,
+                                shape = CircleShape,
+                                color = if (isFullyCached || collection.isFavorite || isSmartFav) colors.accentSoft else colors.surface,
+                                border = BorderStroke(1.dp, if (isFullyCached || isCachingInProgress) colors.accent.copy(alpha = 0.45f) else colors.border),
+                                modifier = Modifier.size(40.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = when {
+                                            isFullyCached -> Icons.Rounded.CloudDone
+                                            downloadMode == OfflineDownloadMode.FAVOURITES_ONLY && !collection.isFavorite && !isSmartFav -> Icons.Rounded.FavoriteBorder
+                                            else -> Icons.Rounded.Download
+                                        },
+                                        contentDescription = stringResource(if (isFullyCached) R.string.detail_downloaded else R.string.detail_download),
+                                        tint = if (isFullyCached || isCachingInProgress) colors.accent else colors.muted,
+                                        modifier = Modifier.size(19.dp)
+                                    )
+                                }
+                            }
+                            if (isCachingInProgress) {
+                                if (cachedCount == 0 && isOfflineSyncRunning) {
+                                    CircularProgressIndicator(
+                                        color = colors.accent,
+                                        trackColor = colors.border,
+                                        strokeWidth = 2.2.dp,
+                                        modifier = Modifier.size(44.dp)
+                                    )
+                                } else {
+                                    CircularProgressIndicator(
+                                        progress = { cacheFraction },
+                                        color = colors.accent,
+                                        trackColor = colors.border,
+                                        strokeWidth = 2.2.dp,
+                                        modifier = Modifier.size(44.dp)
+                                    )
+                                }
+                            }
                         }
                     }
                 }
