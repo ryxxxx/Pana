@@ -92,6 +92,50 @@ class PanaApiClient(
         }
     }
 
+    /**
+     * Fetches the owned tracks directly from Jellyfin 12.4 for any Album or Playlist.
+     * Guarantees playback works even before/without Pana Connect enrichment.
+     */
+    suspend fun fetchJellyfinCollectionTracks(
+        session: JellyfinSession,
+        collection: MusicCollection
+    ): Result<List<Track>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val url = "${session.serverUrl}/Users/${session.userId}/Items?ParentId=${enc(collection.id)}&IncludeItemTypes=Audio&Fields=ProviderIds&SortBy=ParentIndexNumber,IndexNumber,SortName&Limit=250"
+            val req = authedRequest(session, url).get().build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) error("Jellyfin tracks fetch failed (${resp.code})")
+                val root = json.parseToJsonElement(resp.body?.string().orEmpty()).jsonObject
+                root["Items"]?.jsonArray.orEmpty().mapIndexed { idx, el ->
+                    val o = el.jsonObject
+                    val id = o["Id"]?.jsonPrimitive?.content.orEmpty()
+                    val title = o["Name"]?.jsonPrimitive?.content.orEmpty()
+                    val artist = o["Artists"]?.jsonArray?.firstOrNull()?.jsonPrimitive?.content
+                        ?: o["AlbumArtist"]?.jsonPrimitive?.content
+                        ?: collection.artist.orEmpty()
+                    val albumTitle = o["Album"]?.jsonPrimitive?.content ?: collection.title
+                    val albumId = o["AlbumId"]?.jsonPrimitive?.content ?: collection.id
+                    val disc = o["ParentIndexNumber"]?.jsonPrimitive?.intOrNull ?: 1
+                    val trackNum = o["IndexNumber"]?.jsonPrimitive?.intOrNull ?: (idx + 1)
+                    val ticks = o["RunTimeTicks"]?.jsonPrimitive?.longOrNull ?: 0L
+                    Track(
+                        id = id,
+                        title = title,
+                        artist = artist,
+                        albumTitle = albumTitle,
+                        albumId = albumId,
+                        discNumber = disc,
+                        trackNumber = trackNum,
+                        durationMs = ticks / 10_000L,
+                        coverUrl = "${session.serverUrl}/Items/$albumId/Images/Primary?maxWidth=500&api_key=${session.accessToken}",
+                        streamUrl = buildAudioStreamUrl(session, id),
+                        isAvailableOnJellyfin = true
+                    )
+                }
+            }
+        }
+    }
+
     suspend fun fetchPartialAlbum(
         session: JellyfinSession,
         album: MusicCollection
@@ -309,6 +353,7 @@ class PanaApiClient(
     private fun authedRequest(session: JellyfinSession, url: String): Request.Builder =
         Request.Builder()
             .url(url)
+            .header("Authorization", """MediaBrowser Token="${session.accessToken}"""")
             .header("X-Emby-Token", session.accessToken)
             .header("Accept", "application/json")
 

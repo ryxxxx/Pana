@@ -65,8 +65,22 @@ public sealed class JellyfinClient : IJellyfinClient
         try
         {
             var baseUrl = _options.BaseUrl.TrimEnd('/');
-            using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/Library/Refresh");
-            req.Headers.Add("X-Emby-Token", _options.ApiKey);
+            if (!string.IsNullOrWhiteSpace(pathHint))
+            {
+                // Targeted Jellyfin 12.4 notification so newly imported tracks appear in seconds
+                using var targetedReq = CreateAuthedRequest(HttpMethod.Post, $"{baseUrl}/Library/Media/Updated");
+                targetedReq.Content = JsonContent.Create(new
+                {
+                    Updates = new[]
+                    {
+                        new { Path = pathHint, UpdateType = "Created" }
+                    }
+                });
+                using var targetedResp = await _http.SendAsync(targetedReq, ct);
+                if (targetedResp.IsSuccessStatusCode) return;
+            }
+
+            using var req = CreateAuthedRequest(HttpMethod.Post, $"{baseUrl}/Library/Refresh");
             using var resp = await _http.SendAsync(req, ct);
             if (!resp.IsSuccessStatusCode)
             {
@@ -79,12 +93,19 @@ public sealed class JellyfinClient : IJellyfinClient
         }
     }
 
+    private HttpRequestMessage CreateAuthedRequest(HttpMethod method, string url)
+    {
+        var req = new HttpRequestMessage(method, url);
+        req.Headers.TryAddWithoutValidation("Authorization", $"MediaBrowser Token=\"{_options.ApiKey}\"");
+        req.Headers.TryAddWithoutValidation("X-Emby-Token", _options.ApiKey);
+        return req;
+    }
+
     private async Task<IReadOnlyList<JellyfinOwnedTrack>> QueryAudioItemsAsync(string url, CancellationToken ct)
     {
         try
         {
-            using var req = new HttpRequestMessage(HttpMethod.Get, url);
-            req.Headers.Add("X-Emby-Token", _options.ApiKey);
+            using var req = CreateAuthedRequest(HttpMethod.Get, url);
             using var resp = await _http.SendAsync(req, ct);
             if (!resp.IsSuccessStatusCode) return [];
 

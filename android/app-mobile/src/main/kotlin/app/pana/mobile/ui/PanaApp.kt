@@ -66,11 +66,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
+import coil3.request.allowHardware
+import coil3.toBitmap
 import app.pana.core.model.AcquisitionState
 import app.pana.core.model.CollectionKind
 import app.pana.core.model.MusicCollection
@@ -111,7 +118,8 @@ fun PanaApp(viewModel: PanaViewModel) {
                         state = state,
                         onSelectTab = viewModel::selectTab,
                         onOpenNowPlaying = { showNowPlaying = true },
-                        onTogglePlay = viewModel::togglePlayPause
+                        onTogglePlay = viewModel::togglePlayPause,
+                        onArtworkLoaded = viewModel::onArtworkBitmapLoaded
                     )
                 }
             ) { innerPadding ->
@@ -723,16 +731,11 @@ private fun PartialAlbumScreen(
             Spacer(Modifier.height(14.dp))
 
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    modifier = Modifier
-                        .size(88.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(colors.surface)
-                        .border(1.dp, colors.border, RoundedCornerShape(12.dp)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(Icons.Rounded.Album, contentDescription = null, tint = colors.accent, modifier = Modifier.size(36.dp))
-                }
+                PanaArtwork(
+                    coverUrl = collection.coverUrl,
+                    size = 88.dp,
+                    cornerRadius = 12.dp
+                )
                 Spacer(Modifier.width(16.dp))
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(collection.title, color = colors.text, fontSize = 19.sp, fontWeight = FontWeight.Bold)
@@ -885,7 +888,8 @@ private fun PanaBottomChrome(
     state: PanaUiState,
     onSelectTab: (PanaTab) -> Unit,
     onOpenNowPlaying: () -> Unit,
-    onTogglePlay: () -> Unit
+    onTogglePlay: () -> Unit,
+    onArtworkLoaded: (String, android.graphics.Bitmap?) -> Unit
 ) {
     val colors = LocalPanaColors.current
     Column(
@@ -914,21 +918,12 @@ private fun PanaBottomChrome(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                            Box(
-                                modifier = Modifier
-                                    .size(36.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(colors.surface)
-                                    .border(1.dp, colors.border, RoundedCornerShape(8.dp)),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(10.dp)
-                                        .clip(CircleShape)
-                                        .background(colors.accent)
-                                )
-                            }
+                            PanaArtwork(
+                                coverUrl = current.coverUrl,
+                                size = 36.dp,
+                                cornerRadius = 8.dp,
+                                onBitmapLoaded = { bmp -> onArtworkLoaded(current.id, bmp) }
+                            )
                             Spacer(Modifier.width(10.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(current.title, color = colors.text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -1023,16 +1018,11 @@ private fun NowPlayingOverlay(
         }
 
         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(20.dp)) {
-            Box(
-                modifier = Modifier
-                    .size(250.dp)
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(colors.surface)
-                    .border(1.dp, colors.border, RoundedCornerShape(16.dp)),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(Icons.Rounded.Album, contentDescription = null, tint = colors.accent, modifier = Modifier.size(84.dp))
-            }
+            PanaArtwork(
+                coverUrl = track.coverUrl,
+                size = 250.dp,
+                cornerRadius = 16.dp
+            )
 
             Column(modifier = Modifier.fillMaxWidth()) {
                 Text(track.title, color = colors.text, fontSize = 20.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -1207,6 +1197,49 @@ private fun JellyfinLoginOverlay(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun PanaArtwork(
+    coverUrl: String?,
+    size: Dp,
+    cornerRadius: Dp,
+    onBitmapLoaded: ((android.graphics.Bitmap?) -> Unit)? = null
+) {
+    val colors = LocalPanaColors.current
+    val shape = RoundedCornerShape(cornerRadius)
+    val context = LocalContext.current
+
+    Box(
+        modifier = Modifier
+            .size(size)
+            .clip(shape)
+            .background(colors.surface)
+            .border(1.dp, colors.border, shape),
+        contentAlignment = Alignment.Center
+    ) {
+        if (!coverUrl.isNullOrBlank()) {
+            AsyncImage(
+                model = ImageRequest.Builder(context)
+                    .data(coverUrl)
+                    .allowHardware(false) // Required so Palette can sample pixels on Android
+                    .build(),
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                onSuccess = { success ->
+                    onBitmapLoaded?.invoke(runCatching { success.result.image.toBitmap() }.getOrNull())
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            Icon(
+                Icons.Rounded.Album,
+                contentDescription = null,
+                tint = colors.accent,
+                modifier = Modifier.size(size * 0.42f)
+            )
         }
     }
 }

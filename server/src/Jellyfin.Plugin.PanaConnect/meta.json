@@ -1,0 +1,15 @@
+{
+  "guid": "8b4e3c51-6d47-4a1a-9f5c-32c8b09a1e42",
+  "name": "Pana Connect",
+  "overview": "Thin auth & reverse-proxy bridge connecting Pana through Jellyfin 12.4 to your private pana container.",
+  "description": "Proxies authenticated Jellyfin music requests to your private pana Docker container so the Pana mobile app only authenticates once.",
+  "owner": "ryxxxx",
+  "category": "Music",
+  "version": "1.0.0.0",
+  "targetAbi": "12.4.0.0",
+  "status": "Active",
+  "autoUpdate": false,
+  "assemblies": [
+    "Jellyfin.Plugin.PanaConnect.dll"
+  ]
+}

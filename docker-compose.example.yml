@@ -21,6 +21,9 @@ services:
       - PANA__Slskd__BaseUrl=http://gluetun:5030
       - PANA__Slskd__ApiKey=your-slskd-api-key
       # Configurable audio ingestion target (server default: Opus 160 kbps)
+      # Set PostProcessEnabled=false if your existing slskd container already runs
+      # its own post-download script to convert to Opus 160 & move into /music.
+      - PANA__Audio__PostProcessEnabled=true
       - PANA__Audio__Codec=opus
       - PANA__Audio__BitrateKbps=160
       - PANA__Paths__SlskdDownloads=/downloads

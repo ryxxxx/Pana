@@ -28,6 +28,13 @@ public sealed class SlskdOptions
 
 public sealed class AudioOptions
 {
+    /// <summary>
+    /// When true, `pana` watches finished slskd downloads, transcodes to TargetCodec/BitrateKbps,
+    /// writes MusicBrainz tags, and moves files into MusicLibrary.
+    /// Set to false if your existing slskd container already runs its own Opus 160 post-script.
+    /// </summary>
+    public bool PostProcessEnabled { get; set; } = true;
+
     /// <summary>Default server ingestion codec (opus, flac, mp3, aac).</summary>
     public string Codec { get; set; } = "opus";
 

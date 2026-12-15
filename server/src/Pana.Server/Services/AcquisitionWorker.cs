@@ -8,14 +8,16 @@ using Pana.Server.Data;
 namespace Pana.Server.Services;
 
 /// <summary>
-/// Background acquisition worker orchestrating paced slskd searches, transfers,
-/// Opus 160 FFmpeg conversion, TagLibSharp tagging, and Jellyfin library refresh.
+/// Background acquisition worker orchestrating paced slskd searches, download polling,
+/// optional configurable FFmpeg Opus 160 conversion + TagLibSharp tagging, and targeted
+/// Jellyfin 12.4 library refresh.
 /// </summary>
 public sealed class AcquisitionWorker : BackgroundService
 {
     private readonly Channel<string> _queue = Channel.CreateUnbounded<string>();
     private readonly PanaDatabase _db;
     private readonly SlskdClient _slskd;
+    private readonly AudioTranscoderService _transcoder;
     private readonly IJellyfinClient _jellyfin;
     private readonly IOptions<PanaOptions> _options;
     private readonly ILogger<AcquisitionWorker> _logger;
@@ -23,12 +25,14 @@ public sealed class AcquisitionWorker : BackgroundService
     public AcquisitionWorker(
         PanaDatabase db,
         SlskdClient slskd,
+        AudioTranscoderService transcoder,
         IJellyfinClient jellyfin,
         IOptions<PanaOptions> options,
         ILogger<AcquisitionWorker> logger)
     {
         _db = db;
         _slskd = slskd;
+        _transcoder = transcoder;
         _jellyfin = jellyfin;
         _options = options;
         _logger = logger;
@@ -123,7 +127,7 @@ public sealed class AcquisitionWorker : BackgroundService
             return;
         }
 
-        await _db.UpdateJobStateAsync(jobId, AcquisitionState.SearchingPeers, 20, "Searching Soulseek peers via slskd", ct: ct);
+        await _db.UpdateJobStateAsync(jobId, AcquisitionState.SearchingPeers, 15, "Searching Soulseek peers via slskd", ct: ct);
 
         if (job.Kind == AcquisitionKind.SingleTrack)
         {
@@ -139,8 +143,7 @@ public sealed class AcquisitionWorker : BackgroundService
             }
 
             var best = candidates[0];
-            var ok = await _slskd.EnqueueDownloadAsync(best, ct);
-            if (!ok)
+            if (!await _slskd.EnqueueDownloadAsync(best, ct))
             {
                 await _db.UpdateJobStateAsync(jobId, AcquisitionState.Failed, 0, "slskd rejected download enqueue", ct: ct);
                 return;
@@ -149,10 +152,48 @@ public sealed class AcquisitionWorker : BackgroundService
             await _db.UpdateJobStateAsync(
                 jobId,
                 AcquisitionState.Downloading,
-                45,
-                $"Downloading from {best.Username} ({Path.GetFileName(best.Filename)})",
+                30,
+                $"Downloading from {best.Username}",
                 ct: ct);
-            await _jellyfin.TriggerLibraryRefreshAsync(req.Artist, ct);
+
+            var downloadedOk = await WaitForSlskdCompletionAsync(jobId, best, ct);
+            if (!downloadedOk) return;
+
+            if (_options.Value.Audio.PostProcessEnabled)
+            {
+                var localFile = SlskdClient.LocateDownloadedFile(_options.Value.Paths.SlskdDownloads, best.Filename);
+                if (localFile is null)
+                {
+                    await _db.UpdateJobStateAsync(jobId, AcquisitionState.Failed, 0, "Transfer finished in slskd, but file was not found under /downloads", ct: ct);
+                    return;
+                }
+
+                var audioSettings = await _db.GetAudioSettingsAsync(_options.Value.Audio, ct);
+                await _db.UpdateJobStateAsync(jobId, AcquisitionState.Transcoding, 80, $"Converting to {audioSettings.TargetCodec.ToUpperInvariant()} {audioSettings.TargetBitrateKbps}k", ct: ct);
+
+                var importedPath = await _transcoder.ProcessAndImportAsync(
+                    localFile,
+                    new TrackTagMetadata(
+                        Title: req.Title,
+                        Artist: req.Artist,
+                        Album: req.AlbumTitle ?? "Singles",
+                        DiscNumber: 1,
+                        TrackNumber: 0,
+                        MusicBrainzReleaseGroupId: req.MusicBrainzReleaseGroupId,
+                        MusicBrainzRecordingId: req.MusicBrainzRecordingId),
+                    audioSettings,
+                    ct);
+
+                await _db.UpdateJobStateAsync(jobId, AcquisitionState.Importing, 95, "Scanning new track into Jellyfin", ct: ct);
+                await _jellyfin.TriggerLibraryRefreshAsync(Path.GetDirectoryName(importedPath), ct);
+            }
+            else
+            {
+                await _db.UpdateJobStateAsync(jobId, AcquisitionState.Importing, 95, "External slskd post-script active; notifying Jellyfin", ct: ct);
+                await _jellyfin.TriggerLibraryRefreshAsync(null, ct);
+            }
+
+            await _db.UpdateJobStateAsync(jobId, AcquisitionState.Completed, 100, "Ready on Jellyfin", ct: ct);
         }
         else
         {
@@ -167,23 +208,94 @@ public sealed class AcquisitionWorker : BackgroundService
                 return;
             }
 
-            // Group candidates from the top-scoring peer folder
             var topUser = candidates[0].Username;
             var peerFiles = candidates.Where(c => c.Username == topUser).ToList();
-            int enqueued = 0;
+            var enqueued = new List<SlskdCandidate>();
             foreach (var file in peerFiles)
             {
-                if (await _slskd.EnqueueDownloadAsync(file, ct)) enqueued++;
+                if (await _slskd.EnqueueDownloadAsync(file, ct)) enqueued.Add(file);
+            }
+
+            if (enqueued.Count == 0)
+            {
+                await _db.UpdateJobStateAsync(jobId, AcquisitionState.Failed, 0, "slskd rejected album download enqueue", ct: ct);
+                return;
             }
 
             await _db.UpdateJobStateAsync(
                 jobId,
                 AcquisitionState.Downloading,
-                40,
-                $"Queued {enqueued} track(s) from peer {topUser} via slskd",
+                30,
+                $"Downloading {enqueued.Count} track(s) from {topUser}",
                 ct: ct);
-            await _jellyfin.TriggerLibraryRefreshAsync(req.Artist, ct);
+
+            var audioSettings = await _db.GetAudioSettingsAsync(_options.Value.Audio, ct);
+            string? lastAlbumDir = null;
+            int doneCount = 0;
+
+            for (int i = 0; i < enqueued.Count; i++)
+            {
+                var cand = enqueued[i];
+                var ok = await WaitForSlskdCompletionAsync(jobId, cand, ct);
+                if (!ok) continue;
+
+                if (_options.Value.Audio.PostProcessEnabled)
+                {
+                    var localFile = SlskdClient.LocateDownloadedFile(_options.Value.Paths.SlskdDownloads, cand.Filename);
+                    if (localFile is not null)
+                    {
+                        var title = Path.GetFileNameWithoutExtension(localFile);
+                        var importedPath = await _transcoder.ProcessAndImportAsync(
+                            localFile,
+                            new TrackTagMetadata(
+                                Title: title,
+                                Artist: req.Artist,
+                                Album: req.AlbumTitle,
+                                DiscNumber: 1,
+                                TrackNumber: (uint)(i + 1),
+                                MusicBrainzReleaseGroupId: req.MusicBrainzReleaseGroupId,
+                                MusicBrainzRecordingId: null),
+                            audioSettings,
+                            ct);
+                        lastAlbumDir = Path.GetDirectoryName(importedPath);
+                    }
+                }
+                doneCount++;
+                var pct = 30 + (int)(60.0 * doneCount / enqueued.Count);
+                await _db.UpdateJobStateAsync(jobId, AcquisitionState.Transcoding, pct, $"Imported {doneCount}/{enqueued.Count} tracks", ct: ct);
+            }
+
+            await _db.UpdateJobStateAsync(jobId, AcquisitionState.Importing, 95, "Scanning album into Jellyfin", ct: ct);
+            await _jellyfin.TriggerLibraryRefreshAsync(lastAlbumDir, ct);
+            await _db.UpdateJobStateAsync(jobId, AcquisitionState.Completed, 100, $"Imported {doneCount} track(s)", ct: ct);
         }
+    }
+
+    private async Task<bool> WaitForSlskdCompletionAsync(string jobId, SlskdCandidate candidate, CancellationToken ct)
+    {
+        var deadline = DateTimeOffset.UtcNow.AddMinutes(8);
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            ct.ThrowIfCancellationRequested();
+            var progress = await _slskd.GetTransferProgressAsync(candidate.Username, candidate.Filename, ct);
+            if (progress is not null)
+            {
+                if (progress.IsCompleted) return true;
+                if (progress.IsFailed)
+                {
+                    await _db.UpdateJobStateAsync(jobId, AcquisitionState.Failed, 0, $"slskd transfer failed ({progress.State})", ct: ct);
+                    return false;
+                }
+
+                var mappedPct = 30 + (int)(progress.PercentComplete * 0.45);
+                await _db.UpdateJobStateAsync(jobId, AcquisitionState.Downloading, mappedPct, $"slskd: {progress.State} ({progress.PercentComplete:0}%)", ct: ct);
+            }
+
+            await Task.Delay(TimeSpan.FromSeconds(3), ct);
+        }
+
+        await _db.UpdateJobStateAsync(jobId, AcquisitionState.Failed, 0, "Timed out waiting for Soulseek peer transfer", ct: ct);
+        return false;
     }
 
     public static AcquisitionJobDto ToDto(AcquisitionJobEntity e) => new(

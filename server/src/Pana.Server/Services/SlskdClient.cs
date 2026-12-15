@@ -151,6 +151,80 @@ public sealed class SlskdClient
         return resp.IsSuccessStatusCode;
     }
 
+    public sealed record SlskdTransferProgress(string State, double PercentComplete, bool IsCompleted, bool IsFailed);
+
+    /// <summary>
+    /// Polls slskd `/api/v0/transfers/downloads/{username}` for a specific remote file's transfer status.
+    /// </summary>
+    public async Task<SlskdTransferProgress?> GetTransferProgressAsync(
+        string username,
+        string remoteFilename,
+        CancellationToken ct = default)
+    {
+        if (!IsConfigured) return null;
+        try
+        {
+            using var req = CreateRequest(HttpMethod.Get, $"/api/v0/transfers/downloads/{Uri.EscapeDataString(username)}");
+            using var resp = await _http.SendAsync(req, ct);
+            if (!resp.IsSuccessStatusCode) return null;
+
+            using var doc = await JsonDocument.ParseAsync(await resp.Content.ReadAsStreamAsync(ct), cancellationToken: ct);
+            if (!doc.RootElement.TryGetProperty("directories", out var dirs) || dirs.ValueKind != JsonValueKind.Array)
+                return null;
+
+            foreach (var dir in dirs.EnumerateArray())
+            {
+                if (!dir.TryGetProperty("files", out var files) || files.ValueKind != JsonValueKind.Array) continue;
+                foreach (var f in files.EnumerateArray())
+                {
+                    var fn = f.TryGetProperty("filename", out var fnEl) ? fnEl.GetString() : null;
+                    if (!string.Equals(fn, remoteFilename, StringComparison.OrdinalIgnoreCase)) continue;
+
+                    var state = f.TryGetProperty("state", out var stEl) ? stEl.GetString() ?? "" : "";
+                    var pct = f.TryGetProperty("percentComplete", out var pEl) && pEl.ValueKind == JsonValueKind.Number
+                        ? pEl.GetDouble()
+                        : 0.0;
+
+                    var isCompleted = state.Contains("Succeeded", StringComparison.OrdinalIgnoreCase);
+                    var isFailed = state.Contains("Errored", StringComparison.OrdinalIgnoreCase)
+                        || state.Contains("Rejected", StringComparison.OrdinalIgnoreCase)
+                        || state.Contains("TimedOut", StringComparison.OrdinalIgnoreCase)
+                        || state.Contains("Cancelled", StringComparison.OrdinalIgnoreCase);
+
+                    return new SlskdTransferProgress(state, pct, isCompleted, isFailed);
+                }
+            }
+            return null;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "slskd transfer poll failed for {User}/{File}", username, remoteFilename);
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Resolves where slskd saves a completed remote file under the shared `/downloads` mount.
+    /// slskd stores files under `{downloadsRoot}/{lastDirectoryName}/{fileName}`.
+    /// </summary>
+    public static string? LocateDownloadedFile(string downloadsRoot, string remoteFilename)
+    {
+        if (!Directory.Exists(downloadsRoot)) return null;
+        var normalized = remoteFilename.Replace('\\', '/');
+        var segments = normalized.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (segments.Length == 0) return null;
+
+        var fileName = segments[^1];
+        if (segments.Length >= 2)
+        {
+            var direct = Path.Combine(downloadsRoot, segments[^2], fileName);
+            if (File.Exists(direct)) return direct;
+        }
+
+        // Fallback bounded recursive search for matching filename
+        return Directory.EnumerateFiles(downloadsRoot, fileName, SearchOption.AllDirectories).FirstOrDefault();
+    }
+
     /// <summary>
     /// Scores Soulseek files for high-fidelity conversion into Opus 160:
     /// prefers lossless FLAC/WAV -> high-bitrate Opus/MP3 320 -> rejects low-bitrate transcodes.

@@ -1,6 +1,7 @@
 package app.pana.mobile.viewmodel
 
 import android.app.Application
+import android.content.Context
 import android.graphics.Bitmap
 import androidx.compose.ui.graphics.Color
 import androidx.lifecycle.AndroidViewModel
@@ -28,6 +29,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import java.util.UUID
 
 enum class PanaTab {
@@ -61,6 +64,8 @@ data class PanaUiState(
 
 class PanaViewModel(application: Application) : AndroidViewModel(application) {
 
+    private val prefs = application.getSharedPreferences("pana_prefs", Context.MODE_PRIVATE)
+    private val json = Json { ignoreUnknownKeys = true }
     private val api = PanaApiClient()
     private val player = PanaPlayerController(application)
     private var searchJob: Job? = null
@@ -77,7 +82,12 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
     val uiState: StateFlow<PanaUiState> = _uiState.asStateFlow()
 
     init {
-        loadStarterCollections()
+        restorePersistedPreferences()
+        if (_uiState.value.session != null) {
+            refreshRemoteLibrary(_uiState.value.session!!)
+        } else {
+            loadStarterCollections()
+        }
         viewModelScope.launch {
             player.state.collect { playbackState ->
                 _uiState.update { state ->
@@ -92,6 +102,46 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun restorePersistedPreferences() {
+        runCatching {
+            prefs.getString("offline_config", null)?.let { raw ->
+                val cfg = json.decodeFromString<OfflineAudioConfig>(raw)
+                _uiState.update { it.copy(offlineConfig = cfg) }
+            }
+            prefs.getString("jellyfin_session", null)?.let { raw ->
+                val sess = json.decodeFromString<JellyfinSession>(raw)
+                _uiState.update { it.copy(session = sess) }
+            }
+        }
+    }
+
+    private fun persistSession(session: JellyfinSession?) {
+        prefs.edit().apply {
+            if (session == null) remove("jellyfin_session")
+            else putString("jellyfin_session", json.encodeToString(session))
+        }.apply()
+    }
+
+    private fun persistOfflineConfig(config: OfflineAudioConfig) {
+        prefs.edit().putString("offline_config", json.encodeToString(config)).apply()
+    }
+
+    private fun refreshRemoteLibrary(session: JellyfinSession) {
+        viewModelScope.launch {
+            val bridgeOk = api.checkPanaConnectAvailable(session)
+            val updatedSession = session.copy(panaConnectAvailable = bridgeOk)
+            persistSession(updatedSession)
+            _uiState.update { it.copy(session = updatedSession) }
+
+            api.fetchLibraryCollections(updatedSession).onSuccess { remoteCols ->
+                if (remoteCols.isNotEmpty()) {
+                    _uiState.update { it.copy(collections = remoteCols) }
+                    recomputeOfflinePlan()
+                }
+            }
+        }
+    }
+
     fun selectTab(tab: PanaTab) {
         _uiState.update { it.copy(activeTab = tab, selectedCollectionId = null) }
     }
@@ -100,8 +150,24 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(selectedCollectionId = collectionId) }
         val session = _uiState.value.session ?: return
         val col = _uiState.value.collections.firstOrNull { it.id == collectionId } ?: return
-        if (col.kind == CollectionKind.ALBUM && session.panaConnectAvailable) {
-            viewModelScope.launch {
+
+        viewModelScope.launch {
+            // 1. Always load owned tracks directly from Jellyfin 12.4 for immediate playback
+            api.fetchJellyfinCollectionTracks(session, col).onSuccess { ownedTracks ->
+                _uiState.update { s ->
+                    s.copy(collections = s.collections.map {
+                        if (it.id == col.id) it.copy(
+                            tracks = if (it.tracks.size > ownedTracks.size) it.tracks else ownedTracks,
+                            ownedTrackCount = ownedTracks.size,
+                            totalTrackCount = maxOf(it.totalTrackCount, ownedTracks.size)
+                        ) else it
+                    })
+                }
+                recomputeOfflinePlan()
+            }
+
+            // 2. If Pana Connect is active on an Album, overlay full partial-album tracklist with grayed-out missing songs
+            if (col.kind == CollectionKind.ALBUM && session.panaConnectAvailable) {
                 api.fetchPartialAlbum(session, col).onSuccess { enriched ->
                     _uiState.update { s ->
                         s.copy(collections = s.collections.map { if (it.id == enriched.id) enriched else it })
@@ -168,7 +234,9 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateOfflineConfig(transform: (OfflineAudioConfig) -> OfflineAudioConfig) {
-        _uiState.update { it.copy(offlineConfig = transform(it.offlineConfig)) }
+        val next = transform(_uiState.value.offlineConfig)
+        persistOfflineConfig(next)
+        _uiState.update { it.copy(offlineConfig = next) }
         recomputeOfflinePlan()
     }
 
@@ -361,6 +429,7 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
             val deviceId = "pana-android-${UUID.randomUUID().toString().take(8)}"
             api.authenticateJellyfin(serverUrl, username, password, deviceId)
                 .onSuccess { session ->
+                    persistSession(session)
                     _uiState.update { it.copy(session = session, isLoggingIn = false, showLoginDialog = false) }
                     showMessage(
                         if (session.panaConnectAvailable) "Connected to Jellyfin + Pana Connect"
