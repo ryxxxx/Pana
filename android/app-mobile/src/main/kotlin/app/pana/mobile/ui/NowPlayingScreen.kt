@@ -65,7 +65,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -73,12 +72,11 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -92,7 +90,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.lerp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import app.pana.core.model.Track
@@ -144,10 +141,10 @@ fun NowPlayingOverlay(
         showQueue = false
     }
 
-    // Coordinated morph progress: 0f = Artwork Mode, 1f = Queue Mode (A.2)
+    // Pure GPU-driven morph progress: 0f = Artwork Mode, 1f = Queue Mode (A.2)
     val morph by animateFloatAsState(
         targetValue = if (showQueue) 1f else 0f,
-        animationSpec = tween(durationMillis = 300, easing = FastOutSlowInEasing),
+        animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
         label = "player_queue_morph"
     )
 
@@ -160,7 +157,6 @@ fun NowPlayingOverlay(
         }
     }
 
-    // Upgrade Jellyfin artwork resolution for crisp large Now Playing display
     val highResCoverUrl = remember(track.coverUrl) {
         track.coverUrl?.replace("maxWidth=500", "maxWidth=1000")
     }
@@ -168,9 +164,11 @@ fun NowPlayingOverlay(
     val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
 
-    val artworkModeAlpha = (1f - morph * 1.9f).coerceIn(0f, 1f)
-    val queueModeAlpha = ((morph - 0.25f) / 0.75f).coerceIn(0f, 1f)
-    val compactHeaderAlpha = ((morph - 0.40f) / 0.60f).coerceIn(0f, 1f)
+    val upcomingStartIndex = (currentIndex + 1).coerceAtLeast(0)
+    val upcomingTracks = remember(queue, upcomingStartIndex) {
+        if (upcomingStartIndex < queue.size) queue.subList(upcomingStartIndex, queue.size)
+        else emptyList()
+    }
 
     BoxWithConstraints(
         modifier = Modifier
@@ -181,45 +179,57 @@ fun NowPlayingOverlay(
         val screenWidthDp = maxWidth
         val screenHeightDp = maxHeight
 
-        // Artwork geometry: morphs smoothly from centered rounded square -> top-left 52dp cover
-        val expandedArtSize = (screenWidthDp - 64.dp).coerceIn(240.dp, 304.dp)
+        // Vertically centered artwork geometry in the upper canvas above the controls deck
+        val expandedArtSize = (screenWidthDp - 68.dp).coerceIn(248.dp, 308.dp)
         val compactArtSize = 52.dp
-        val currentArtSize = lerp(expandedArtSize, compactArtSize, morph)
+
+        val topSafeY = statusTop + 34.dp
+        val controlsTopY = (screenHeightDp - navBottom - 332.dp).coerceAtLeast(topSafeY + expandedArtSize + 12.dp)
+        val availableUpperHeight = (controlsTopY - topSafeY).coerceAtLeast(expandedArtSize)
 
         val expandedArtX = (screenWidthDp - expandedArtSize) / 2f
+        val expandedArtY = topSafeY + (availableUpperHeight - expandedArtSize) / 2f
         val compactArtX = 20.dp
-        val currentArtX = lerp(expandedArtX, compactArtX, morph)
-
-        val expandedArtY = statusTop + 56.dp
         val compactArtY = statusTop + 26.dp
-        val currentArtY = lerp(expandedArtY, compactArtY, morph)
 
-        val currentArtCorner = lerp(18.dp, 10.dp, morph)
+        val expandedArtSizePx = with(density) { expandedArtSize.toPx() }
+        val compactArtSizePx = with(density) { compactArtSize.toPx() }
+        val expandedArtXPx = with(density) { expandedArtX.toPx() }
+        val expandedArtYPx = with(density) { expandedArtY.toPx() }
+        val compactArtXPx = with(density) { compactArtX.toPx() }
+        val compactArtYPx = with(density) { compactArtY.toPx() }
 
-        // 1. Soft radial accent bleed melting outward from behind the artwork into pure #000000
-        if (artworkModeAlpha > 0.01f) {
-            val centerXPx = with(density) { (screenWidthDp / 2f).toPx() }
-            val centerYPx = with(density) { (expandedArtY + expandedArtSize * 0.52f).toPx() }
-            val glowRadiusPx = with(density) { (screenWidthDp * 0.92f).toPx() }
+        val targetScale = (compactArtSizePx / expandedArtSizePx).coerceIn(0.1f, 1f)
+        val artScale = lerp(1f, targetScale, morph)
+        val artTx = lerp(expandedArtXPx, compactArtXPx, morph)
+        val artTy = lerp(expandedArtYPx, compactArtYPx, morph)
 
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .alpha(artworkModeAlpha)
-                    .background(
-                        Brush.radialGradient(
-                            0.0f to colors.accent.copy(alpha = 0.36f),
-                            0.42f to colors.accent.copy(alpha = 0.16f),
-                            0.74f to colors.accent.copy(alpha = 0.04f),
-                            1.0f to Color.Transparent,
-                            center = Offset(centerXPx, centerYPx),
-                            radius = glowRadiusPx
-                        )
+        val artworkModeAlpha = (1f - morph * 1.7f).coerceIn(0f, 1f)
+        val queueModeAlpha = ((morph - 0.15f) / 0.85f).coerceIn(0f, 1f)
+
+        // 1. Rich radial accent bleed radiating outward from behind the rounded cover into pure #000000
+        val centerXPx = with(density) { (screenWidthDp / 2f).toPx() }
+        val centerYPx = expandedArtYPx + expandedArtSizePx * 0.50f
+        val glowRadiusPx = with(density) { (screenWidthDp * 1.05f).toPx() }
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer { alpha = artworkModeAlpha }
+                .background(
+                    Brush.radialGradient(
+                        0.0f to colors.accent.copy(alpha = 0.62f),
+                        0.36f to colors.accent.copy(alpha = 0.36f),
+                        0.64f to colors.accent.copy(alpha = 0.13f),
+                        0.88f to colors.accent.copy(alpha = 0.03f),
+                        1.0f to Color.Transparent,
+                        center = Offset(centerXPx, centerYPx),
+                        radius = glowRadiusPx
                     )
-            )
-        }
+                )
+        )
 
-        // 2. Top drag handle pill (pure minimal affordance)
+        // 2. Top drag handle pill
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -236,7 +246,8 @@ fun NowPlayingOverlay(
                         }
                     }
                 )
-                .padding(top = 10.dp, bottom = 10.dp),
+                .padding(top = 10.dp, bottom = 10.dp)
+                .zIndex(3f),
             contentAlignment = Alignment.Center
         ) {
             Box(
@@ -248,18 +259,135 @@ fun NowPlayingOverlay(
             )
         }
 
-        // 3. Artwork Mode Deck (Title/Artist, Scrub Bar, Transport, Bottom Output & Queue on pure #000000)
-        if (artworkModeAlpha > 0.01f) {
+        // 3. Pre-mounted Queue Layer (zero frame-1 inflation lag! GPU alpha + slide only)
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .zIndex(if (showQueue) 2f else 0f)
+                .graphicsLayer {
+                    alpha = queueModeAlpha
+                    translationY = (1f - morph) * 44f
+                }
+                .padding(top = compactArtY)
+        ) {
+            // Compact Top Now Playing Header (tap anywhere on cover/title to morph back to Artwork)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(compactArtSize)
+                    .clickable(enabled = showQueue) { showQueue = false }
+                    .padding(start = compactArtX + compactArtSize + 12.dp, end = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = track.title,
+                        color = colors.text,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = track.artist.ifBlank { track.albumTitle },
+                        color = colors.muted,
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                IconButton(onClick = onTogglePlay, enabled = showQueue) {
+                    Icon(
+                        imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                        contentDescription = stringResource(R.string.cd_play_pause),
+                        tint = colors.text,
+                        modifier = Modifier.size(26.dp)
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(14.dp))
+
+            // Up Next + Single Borderless Context-Aware Shuffle Toggle
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                PanaSectionHeader(stringResource(R.string.np_up_next))
+                Box(contentAlignment = Alignment.Center) {
+                    IconButton(
+                        onClick = onToggleShuffle,
+                        enabled = showQueue,
+                        modifier = Modifier.size(40.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Shuffle,
+                            contentDescription = stringResource(R.string.cd_shuffle),
+                            tint = if (shuffleEnabled) colors.accent else colors.muted,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                    if (shuffleEnabled) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(bottom = 4.dp)
+                                .size(4.dp)
+                                .clip(CircleShape)
+                                .background(colors.accent)
+                        )
+                    }
+                }
+            }
+
+            HorizontalDivider(color = colors.border, thickness = 1.dp, modifier = Modifier.padding(horizontal = 20.dp))
+
+            if (upcomingTracks.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = stringResource(R.string.np_queue_empty),
+                        color = colors.muted,
+                        fontSize = 13.sp
+                    )
+                }
+            } else {
+                DraggableUpcomingQueueList(
+                    upcomingTracks = upcomingTracks,
+                    upcomingStartIndex = upcomingStartIndex,
+                    bottomPadding = navBottom + 28.dp,
+                    onPlayQueueIndex = onPlayQueueIndex,
+                    onPlayNext = onPlayNext,
+                    onMoveQueueItem = onMoveQueueItem,
+                    onRemoveFromQueue = onRemoveFromQueue,
+                    onLongPressTrack = onLongPressTrack,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+
+        // 4. Artwork Mode Controls Deck (GPU alpha + slide, sits cleanly on pure #000000)
+        if (!showQueue || artworkModeAlpha > 0.01f) {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
+                    .zIndex(if (!showQueue) 2f else 1f)
                     .graphicsLayer {
                         alpha = artworkModeAlpha
-                        translationY = morph * 48f
+                        translationY = morph * 36f
                     }
                     .draggable(
                         state = dismissDragState,
                         orientation = Orientation.Vertical,
+                        enabled = !showQueue,
                         onDragStopped = {
                             scope.launch {
                                 if (dragOffsetY.value >= dismissThresholdPx) onDismiss()
@@ -272,7 +400,7 @@ fun NowPlayingOverlay(
                     .padding(bottom = 18.dp),
                 verticalArrangement = Arrangement.Bottom
             ) {
-                // Title (taps to Album) & Artist (taps to Artist) — no horizontal 3-dot menu
+                // Title -> Album, Artist -> Artist (no horizontal 3-dot button)
                 Column(
                     modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(3.dp)
@@ -284,7 +412,7 @@ fun NowPlayingOverlay(
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.clickable(enabled = !track.albumId.isNullOrBlank()) {
+                        modifier = Modifier.clickable(enabled = !showQueue && !track.albumId.isNullOrBlank()) {
                             track.albumId?.let { onOpenAlbum(it) }
                         }
                     )
@@ -295,7 +423,7 @@ fun NowPlayingOverlay(
                         fontWeight = FontWeight.Normal,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.clickable(enabled = track.artist.isNotBlank()) {
+                        modifier = Modifier.clickable(enabled = !showQueue && track.artist.isNotBlank()) {
                             onOpenArtist(track.artist)
                         }
                     )
@@ -303,7 +431,6 @@ fun NowPlayingOverlay(
 
                 Spacer(Modifier.height(22.dp))
 
-                // Sleek scrubbable progress bar + elapsed / remaining timestamps
                 PanaScrubBar(
                     positionMs = positionMs,
                     durationMs = durationMs,
@@ -312,13 +439,12 @@ fun NowPlayingOverlay(
 
                 Spacer(Modifier.height(22.dp))
 
-                // Hero centered transport controls
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceEvenly,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    IconButton(onClick = onPrev, modifier = Modifier.size(56.dp)) {
+                    IconButton(onClick = onPrev, enabled = !showQueue, modifier = Modifier.size(56.dp)) {
                         Icon(
                             imageVector = Icons.Rounded.FastRewind,
                             contentDescription = stringResource(R.string.cd_previous),
@@ -326,7 +452,7 @@ fun NowPlayingOverlay(
                             modifier = Modifier.size(40.dp)
                         )
                     }
-                    IconButton(onClick = onTogglePlay, modifier = Modifier.size(72.dp)) {
+                    IconButton(onClick = onTogglePlay, enabled = !showQueue, modifier = Modifier.size(72.dp)) {
                         Icon(
                             imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                             contentDescription = stringResource(R.string.cd_play_pause),
@@ -334,7 +460,7 @@ fun NowPlayingOverlay(
                             modifier = Modifier.size(54.dp)
                         )
                     }
-                    IconButton(onClick = onNext, modifier = Modifier.size(56.dp)) {
+                    IconButton(onClick = onNext, enabled = !showQueue, modifier = Modifier.size(56.dp)) {
                         Icon(
                             imageVector = Icons.Rounded.FastForward,
                             contentDescription = stringResource(R.string.cd_next),
@@ -344,9 +470,8 @@ fun NowPlayingOverlay(
                     }
                 }
 
-                Spacer(Modifier.height(26.dp))
+                Spacer(Modifier.height(24.dp))
 
-                // Output (left) and Queue (right) directly on pure #000000 (Artwork Mode only!)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -356,6 +481,7 @@ fun NowPlayingOverlay(
                 ) {
                     IconButton(
                         onClick = { openSystemAudioOutputSwitcher(context) },
+                        enabled = !showQueue,
                         modifier = Modifier.size(52.dp)
                     ) {
                         Icon(
@@ -369,6 +495,7 @@ fun NowPlayingOverlay(
                     Box(contentAlignment = Alignment.Center) {
                         IconButton(
                             onClick = { showQueue = true },
+                            enabled = !showQueue,
                             modifier = Modifier.size(52.dp)
                         ) {
                             Icon(
@@ -393,147 +520,21 @@ fun NowPlayingOverlay(
             }
         }
 
-        // 4. Queue Mode Layer (Compact Top Header + Up Next + Borderless Shuffle + Edge-to-Edge Upcoming List)
-        if (queueModeAlpha > 0.01f) {
-            val upcomingStartIndex = (currentIndex + 1).coerceAtLeast(0)
-            val upcomingTracks = remember(queue, upcomingStartIndex) {
-                if (upcomingStartIndex < queue.size) queue.subList(upcomingStartIndex, queue.size)
-                else emptyList()
-            }
-
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer {
-                        alpha = queueModeAlpha
-                        translationY = (1f - morph) * 56f
-                    }
-                    .padding(top = compactArtY)
-            ) {
-                // Compact Top Now Playing Header (tapping anywhere on the text/cover morphs back to Artwork!)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(compactArtSize)
-                        .clickable { showQueue = false }
-                        .padding(start = compactArtX + compactArtSize + 12.dp, end = 14.dp)
-                        .alpha(compactHeaderAlpha),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = track.title,
-                            color = colors.text,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = track.artist.ifBlank { track.albumTitle },
-                            color = colors.muted,
-                            fontSize = 13.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    IconButton(onClick = onTogglePlay) {
-                        Icon(
-                            imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                            contentDescription = stringResource(R.string.cd_play_pause),
-                            tint = colors.text,
-                            modifier = Modifier.size(26.dp)
-                        )
-                    }
-                }
-
-                Spacer(Modifier.height(14.dp))
-
-                // Up Next + Single Borderless Shuffle Toggle (Repeat removed)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 6.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    PanaSectionHeader(stringResource(R.string.np_up_next))
-                    Box(contentAlignment = Alignment.Center) {
-                        IconButton(
-                            onClick = onToggleShuffle,
-                            modifier = Modifier.size(40.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Shuffle,
-                                contentDescription = stringResource(R.string.cd_shuffle),
-                                tint = if (shuffleEnabled) colors.accent else colors.muted,
-                                modifier = Modifier.size(22.dp)
-                            )
-                        }
-                        if (shuffleEnabled) {
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.BottomCenter)
-                                    .padding(bottom = 4.dp)
-                                    .size(4.dp)
-                                    .clip(CircleShape)
-                                    .background(colors.accent)
-                            )
-                        }
-                    }
-                }
-
-                HorizontalDivider(color = colors.border, thickness = 1.dp, modifier = Modifier.padding(horizontal = 20.dp))
-
-                // Upcoming-Only Reorderable Queue (scrolls edge-to-edge behind OS nav bar, zero bottom bar!)
-                if (upcomingTracks.isEmpty()) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1f),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = stringResource(R.string.np_queue_empty),
-                            color = colors.muted,
-                            fontSize = 13.sp
-                        )
-                    }
-                } else {
-                    DraggableUpcomingQueueList(
-                        upcomingTracks = upcomingTracks,
-                        upcomingStartIndex = upcomingStartIndex,
-                        bottomPadding = navBottom + 28.dp,
-                        onPlayQueueIndex = onPlayQueueIndex,
-                        onPlayNext = onPlayNext,
-                        onMoveQueueItem = onMoveQueueItem,
-                        onRemoveFromQueue = onRemoveFromQueue,
-                        onLongPressTrack = onLongPressTrack,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-            }
-        }
-
-        // 5. Shared Morphing Rounded Artwork Card (always rendered on top during morph!)
+        // 5. Shared Morphing Artwork Card — Fixed size, 100% GPU graphicsLayer transform (0 relayouts!)
         Box(
             modifier = Modifier
-                .offset(x = currentArtX, y = currentArtY)
-                .size(currentArtSize)
-                .shadow(
-                    elevation = lerp(24.dp, 4.dp, morph),
-                    shape = RoundedCornerShape(currentArtCorner),
-                    ambientColor = colors.accent.copy(alpha = 0.45f),
-                    spotColor = colors.accent.copy(alpha = 0.45f)
-                )
-                .clip(RoundedCornerShape(currentArtCorner))
+                .size(expandedArtSize)
+                .zIndex(4f)
+                .graphicsLayer {
+                    transformOrigin = TransformOrigin(0f, 0f)
+                    scaleX = artScale
+                    scaleY = artScale
+                    translationX = artTx
+                    translationY = artTy
+                }
+                .clip(RoundedCornerShape(18.dp))
                 .background(colors.surface)
-                .border(
-                    width = 1.dp,
-                    color = colors.text.copy(alpha = lerp(0.10f, 0.06f, morph)),
-                    shape = RoundedCornerShape(currentArtCorner)
-                )
+                .border(1.dp, colors.text.copy(alpha = 0.12f), RoundedCornerShape(18.dp))
                 .clickable(enabled = showQueue) { showQueue = false }
         ) {
             if (!highResCoverUrl.isNullOrBlank()) {
@@ -554,7 +555,7 @@ fun NowPlayingOverlay(
                     Text(
                         text = track.title.firstOrNull()?.uppercaseChar()?.toString() ?: "♪",
                         color = colors.accent.copy(alpha = 0.55f),
-                        fontSize = if (showQueue) 20.sp else 72.sp,
+                        fontSize = 72.sp,
                         fontWeight = FontWeight.Bold
                     )
                 }
@@ -586,7 +587,6 @@ private fun DraggableUpcomingQueueList(
     val latestTracks by rememberUpdatedState(upcomingTracks)
     val latestStartIndex by rememberUpdatedState(upcomingStartIndex)
 
-    // Assign stable per-occurrence keys so dragging doesn't cancel pointerInput mid-swap
     val keyedTracks = remember(upcomingTracks) {
         val seen = mutableMapOf<String, Int>()
         upcomingTracks.map { t ->
@@ -648,7 +648,6 @@ private fun DraggableUpcomingQueueList(
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
-                        // Touch drag handle for smooth vertical reordering across swaps
                         Box(
                             modifier = Modifier
                                 .size(40.dp)

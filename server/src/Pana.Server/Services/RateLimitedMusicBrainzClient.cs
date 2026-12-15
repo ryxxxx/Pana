@@ -122,22 +122,30 @@ public sealed class RateLimitedMusicBrainzClient
                 if (string.IsNullOrWhiteSpace(rgId)) return null;
             }
 
-            // Pick the primary official release in the Release Group with full tracklist
-            var url = $"https://musicbrainz.org/ws/2/release?release-group={Uri.EscapeDataString(rgId)}&inc=recordings+artist-credits+isrcs&fmt=json&limit=5";
+            // Pick the primary official Digital/CD release in the Release Group with full tracklist
+            var url = $"https://musicbrainz.org/ws/2/release?release-group={Uri.EscapeDataString(rgId)}&inc=recordings+artist-credits+isrcs&fmt=json&limit=20";
             using var doc = await ScheduleAsync(priority, token => GetJsonAsync(url, token), ct);
             if (doc is null || !doc.RootElement.TryGetProperty("releases", out var releases) || releases.GetArrayLength() == 0)
             {
                 return null;
             }
 
-            // Prefer official release with the highest track count (standard edition)
+            // Prefer official Digital Media > CD > Vinyl/Cassette, avoiding duplicate-disc combo packs
+            // (e.g. LP + Bonus CD) while keeping genuine multi-disc double albums intact.
             JsonElement bestRelease = releases[0];
-            int bestScore = -1;
+            int bestScore = int.MinValue;
             foreach (var rel in releases.EnumerateArray())
             {
                 var status = rel.TryGetProperty("status", out var st) ? st.GetString() : null;
                 var trackCount = CountMediaTracks(rel);
-                var score = (status == "Official" ? 1000 : 0) + trackCount;
+                if (trackCount == 0) continue;
+
+                var hasDuplicateDisc = HasDuplicateDisc(rel);
+                var formatScore = ScoreMediaFormat(rel);
+                var score = (status == "Official" ? 1000 : 0)
+                    + formatScore
+                    + (hasDuplicateDisc ? -800 : 200)
+                    + Math.Min(trackCount, 60);
                 if (score > bestScore)
                 {
                     bestScore = score;
@@ -194,6 +202,23 @@ public sealed class RateLimitedMusicBrainzClient
 
             if (tracks.Count == 0) return null;
 
+            // If even the best release had a duplicate disc (e.g. LP + Bonus CD), keep only non-duplicate discs
+            var byDisc = tracks.GroupBy(t => t.DiscNumber).OrderBy(g => g.Key).ToList();
+            if (byDisc.Count > 1)
+            {
+                var disc1Keys = byDisc[0].Select(t => PanaDatabase.NormalizeKey(t.Title)).Where(k => k.Length > 0).ToHashSet();
+                tracks = byDisc
+                    .Where((g, idx) =>
+                    {
+                        if (idx == 0) return true;
+                        var list = g.ToList();
+                        var overlap = list.Count(t => disc1Keys.Contains(PanaDatabase.NormalizeKey(t.Title)));
+                        return list.Count == 0 || overlap * 2 < list.Count;
+                    })
+                    .SelectMany(g => g)
+                    .ToList();
+            }
+
             return new CachedAlbumRecord(
                 CacheKey: PanaDatabase.BuildAlbumCacheKey(resolvedArtist, resolvedTitle),
                 MusicBrainzReleaseGroupId: rgId,
@@ -235,6 +260,73 @@ public sealed class RateLimitedMusicBrainzClient
             return null;
         }
         return await JsonDocument.ParseAsync(await resp.Content.ReadAsStreamAsync(ct), cancellationToken: ct);
+    }
+
+    private static int ScoreMediaFormat(JsonElement release)
+    {
+        if (!release.TryGetProperty("media", out var media) || media.ValueKind != JsonValueKind.Array)
+            return 0;
+
+        bool hasDigital = false;
+        bool hasCd = false;
+        bool hasVinylOrTape = false;
+        bool hasVideoDisc = false;
+
+        foreach (var m in media.EnumerateArray())
+        {
+            var fmt = m.TryGetProperty("format", out var fEl) ? fEl.GetString() : null;
+            if (string.IsNullOrWhiteSpace(fmt)) continue;
+
+            if (fmt.Contains("Digital", StringComparison.OrdinalIgnoreCase))
+                hasDigital = true;
+            else if (fmt.Contains("CD", StringComparison.OrdinalIgnoreCase))
+                hasCd = true;
+            else if (fmt.Contains("DVD", StringComparison.OrdinalIgnoreCase) || fmt.Contains("Blu-ray", StringComparison.OrdinalIgnoreCase))
+                hasVideoDisc = true;
+            else if (fmt.Contains("Vinyl", StringComparison.OrdinalIgnoreCase) || fmt.Contains("Cassette", StringComparison.OrdinalIgnoreCase))
+                hasVinylOrTape = true;
+        }
+
+        if (hasVideoDisc) return -150;
+        if (hasDigital && !hasVinylOrTape) return 400;
+        if (hasCd && !hasVinylOrTape) return 300;
+        if (hasDigital || hasCd) return 150;
+        return 0;
+    }
+
+    private static bool HasDuplicateDisc(JsonElement release)
+    {
+        if (!release.TryGetProperty("media", out var media) || media.ValueKind != JsonValueKind.Array || media.GetArrayLength() <= 1)
+            return false;
+
+        HashSet<string>? disc1Titles = null;
+        int discIndex = 0;
+        foreach (var m in media.EnumerateArray())
+        {
+            if (!m.TryGetProperty("tracks", out var tArr) || tArr.ValueKind != JsonValueKind.Array)
+            {
+                discIndex++;
+                continue;
+            }
+            var titles = new List<string>();
+            foreach (var tr in tArr.EnumerateArray())
+            {
+                var title = tr.TryGetProperty("title", out var tEl) ? tEl.GetString() : null;
+                if (!string.IsNullOrWhiteSpace(title))
+                    titles.Add(PanaDatabase.NormalizeKey(title));
+            }
+            if (discIndex == 0)
+            {
+                disc1Titles = titles.ToHashSet();
+            }
+            else if (disc1Titles is { Count: > 0 } && titles.Count > 0)
+            {
+                var overlap = titles.Count(t => disc1Titles.Contains(t));
+                if (overlap * 2 >= titles.Count) return true;
+            }
+            discIndex++;
+        }
+        return false;
     }
 
     private static int CountMediaTracks(JsonElement release)

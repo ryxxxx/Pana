@@ -24,10 +24,13 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -97,6 +100,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
@@ -279,6 +283,8 @@ fun PanaApp(viewModel: PanaViewModel) {
 
                 val hasOverlayOpen = activeCollection != null || activeArtist != null || state.showSettings
                 val saveableHolder = rememberSaveableStateHolder()
+                val navBottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+                val listBottomPadding = (if (state.playback.currentTrack != null) 216.dp else 132.dp) + navBottomInset
 
                 // Z-Zoom parent depth response while Detail or Settings is open
                 val parentScale by animateFloatAsState(
@@ -323,6 +329,7 @@ fun PanaApp(viewModel: PanaViewModel) {
                                 when (tab) {
                                     PanaTab.HOME -> HomeScreen(
                                         state = state,
+                                        bottomPadding = listBottomPadding,
                                         onOpenCollection = { col -> viewModel.openCollection(col.id, col) },
                                         onOpenRemoteAlbum = viewModel::openRemoteAlbum,
                                         onOpenActivitySheet = { viewModel.openActivitySheet(true) },
@@ -331,6 +338,7 @@ fun PanaApp(viewModel: PanaViewModel) {
 
                                     PanaTab.SEARCH -> SearchScreen(
                                         state = state,
+                                        bottomPadding = listBottomPadding,
                                         onQueryChanged = viewModel::onSearchQueryChanged,
                                         onRecordSearch = viewModel::recordSearchQuery,
                                         onRemoveRecentSearch = viewModel::removeRecentSearch,
@@ -350,6 +358,7 @@ fun PanaApp(viewModel: PanaViewModel) {
 
                                     PanaTab.LIBRARY -> LibraryScreen(
                                         state = state,
+                                        bottomPadding = listBottomPadding,
                                         onOpenCollection = viewModel::openCollection,
                                         onOpenSettings = { viewModel.openSettings(true) },
                                         onEnqueueCollection = viewModel::enqueueCollection,
@@ -386,6 +395,7 @@ fun PanaApp(viewModel: PanaViewModel) {
                         ArtistScreen(
                             detail = artistToShow,
                             activeJobs = state.activeJobs,
+                            bottomPadding = listBottomPadding,
                             onPlayAll = { tracks -> viewModel.playTracksList(tracks) },
                             onPlayTrack = viewModel::playSingleTrack,
                             onPlayNext = viewModel::playTrackNext,
@@ -415,6 +425,7 @@ fun PanaApp(viewModel: PanaViewModel) {
                                 activeJobs = state.activeJobs,
                                 cachedCount = state.cachedTrackCountByCollection[colToShow.id] ?: 0,
                                 isLoadingRemoteAlbum = state.isLoadingRemoteAlbum && colToShow.id == state.previewRemoteAlbum?.id,
+                                bottomPadding = listBottomPadding,
                                 hideUnavailable = state.hideUnavailableTracks,
                                 onToggleHideUnavailable = viewModel::toggleHideUnavailable,
                                 onOpenMenu = { openCollectionMenu(colToShow) },
@@ -947,6 +958,7 @@ private fun AuthStepCard(
 @Composable
 private fun HomeScreen(
     state: PanaUiState,
+    bottomPadding: Dp,
     onOpenCollection: (MusicCollection) -> Unit,
     onOpenRemoteAlbum: (MusicCollection) -> Unit,
     onOpenActivitySheet: () -> Unit,
@@ -959,7 +971,7 @@ private fun HomeScreen(
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(bottom = 148.dp),
+        contentPadding = PaddingValues(bottom = bottomPadding),
         verticalArrangement = Arrangement.spacedBy(24.dp)
     ) {
         item {
@@ -1100,6 +1112,7 @@ private fun HorizontalCollectionSection(
 @Composable
 private fun SearchScreen(
     state: PanaUiState,
+    bottomPadding: Dp,
     onQueryChanged: (String) -> Unit,
     onRecordSearch: (String) -> Unit,
     onRemoveRecentSearch: (String) -> Unit,
@@ -1160,7 +1173,7 @@ private fun SearchScreen(
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(bottom = 148.dp)
+        contentPadding = PaddingValues(bottom = bottomPadding)
     ) {
         item {
             PanaTopHeader(stringResource(R.string.tab_search))
@@ -1446,6 +1459,7 @@ private fun SearchScreen(
 @Composable
 private fun LibraryScreen(
     state: PanaUiState,
+    bottomPadding: Dp,
     onOpenCollection: (String) -> Unit,
     onOpenSettings: () -> Unit,
     onEnqueueCollection: (MusicCollection) -> Unit,
@@ -1477,7 +1491,7 @@ private fun LibraryScreen(
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(bottom = 148.dp)
+        contentPadding = PaddingValues(bottom = bottomPadding)
     ) {
         item {
             PanaTopHeader(
@@ -1598,6 +1612,7 @@ private fun PartialAlbumScreen(
     activeJobs: List<AcquisitionJob>,
     cachedCount: Int,
     isLoadingRemoteAlbum: Boolean,
+    bottomPadding: Dp,
     hideUnavailable: Boolean,
     onToggleHideUnavailable: () -> Unit,
     onOpenMenu: () -> Unit,
@@ -1612,15 +1627,17 @@ private fun PartialAlbumScreen(
     onLongPressTrack: (Track) -> Unit
 ) {
     val colors = LocalPanaColors.current
-    val tracks = if (hideUnavailable) collection.tracks.filter { it.isAvailableOnJellyfin } else collection.tracks
+    val isPlaylist = collection.kind == CollectionKind.PLAYLIST
+    val baseTracks = if (hideUnavailable) collection.tracks.filter { it.isAvailableOnJellyfin } else collection.tracks
+    val tracks = if (isPlaylist) baseTracks else baseTracks.sortedWith(compareBy<Track> { it.discNumber }.thenBy { it.trackNumber })
+    val hasMultipleDiscs = !isPlaylist && tracks.map { it.discNumber }.distinct().size > 1
     val missingTracks = collection.tracks.filter { !it.isAvailableOnJellyfin }
     val allMissingQueued = missingTracks.isNotEmpty() && missingTracks.all { it.acquisitionState != AcquisitionState.NOT_REQUESTED }
-    val isPlaylist = collection.kind == CollectionKind.PLAYLIST
     val isRemoteOnly = collection.ownedTrackCount == 0
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(top = 16.dp, bottom = 148.dp)
+        contentPadding = PaddingValues(top = 16.dp, bottom = bottomPadding)
     ) {
         item {
             Column(modifier = Modifier.padding(horizontal = 20.dp)) {
@@ -1772,7 +1789,29 @@ private fun PartialAlbumScreen(
             }
         }
 
-        itemsIndexed(tracks, key = { idx, t -> "trk_${idx}_${t.id}" }) { _, track ->
+        itemsIndexed(tracks, key = { idx, t -> "trk_${idx}_${t.id}" }) { idx, track ->
+            val showDiscHeader = hasMultipleDiscs && (idx == 0 || tracks[idx - 1].discNumber != track.discNumber)
+            if (showDiscHeader) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(
+                            start = 20.dp,
+                            end = 20.dp,
+                            top = if (idx == 0) 12.dp else 18.dp,
+                            bottom = 6.dp
+                        ),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = stringResource(R.string.detail_disc_header, track.discNumber),
+                        color = colors.muted,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = 0.5.sp
+                    )
+                }
+            }
             val isPlayingThis = track.id == currentTrackId
             val queued = track.acquisitionState != AcquisitionState.NOT_REQUESTED
 

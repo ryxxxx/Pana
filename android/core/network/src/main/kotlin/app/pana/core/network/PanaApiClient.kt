@@ -402,7 +402,7 @@ class PanaApiClient(
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) error("Pana Connect partial album failed (${resp.code})")
                 val root = json.parseToJsonElement(resp.body?.string().orEmpty()).jsonObject
-                val tracks = root["tracks"]?.jsonArray.orEmpty().mapIndexed { idx, el ->
+                val rawTracks = root["tracks"]?.jsonArray.orEmpty().mapIndexed { idx, el ->
                     val o = el.jsonObject
                     val available = o.boolOrFalse("isAvailableOnJellyfin")
                     val jfId = o.strOrNull("jellyfinItemId")
@@ -425,9 +425,40 @@ class PanaApiClient(
                     )
                 }
 
+                // Guard against multi-disc MB releases (e.g. CD+Vinyl / CD+DVD) duplicating the same album tracks
+                fun normTitle(s: String): String = s.lowercase().replace(Regex("[^a-z0-9]"), "")
+                val byDisc = rawTracks.groupBy { it.discNumber }
+                val disc1Titles = byDisc[1].orEmpty().map { normTitle(it.title) }.filter { it.isNotBlank() }.toSet()
+                val collapsedDiscs = if (byDisc.size > 1 && disc1Titles.isNotEmpty()) {
+                    byDisc.toSortedMap().flatMap { (discNum, discTracks) ->
+                        if (discNum == 1) {
+                            discTracks
+                        } else {
+                            val overlap = discTracks.count { normTitle(it.title) in disc1Titles }
+                            if (discTracks.isNotEmpty() && overlap * 2 >= discTracks.size) emptyList() else discTracks
+                        }
+                    }
+                } else {
+                    rawTracks
+                }
+
+                // Also ensure no single Jellyfin track ID or identical (disc, track, title) is ever emitted twice
+                val seenOwnedIds = mutableSetOf<String>()
+                val seenNormalizedTitles = mutableSetOf<String>()
+                val tracks = collapsedDiscs.filter { t ->
+                    if (t.isAvailableOnJellyfin) {
+                        val idOk = seenOwnedIds.add(t.id)
+                        if (idOk) seenNormalizedTitles.add(normTitle(t.title))
+                        idOk
+                    } else {
+                        // Drop a missing slot if an identical normalized title is already present as an owned track
+                        normTitle(t.title) !in seenNormalizedTitles
+                    }
+                }
+
                 album.copy(
-                    totalTrackCount = root.intOrNull("totalTrackCount") ?: tracks.size,
-                    ownedTrackCount = root.intOrNull("ownedTrackCount") ?: tracks.count { it.isAvailableOnJellyfin },
+                    totalTrackCount = tracks.size,
+                    ownedTrackCount = tracks.count { it.isAvailableOnJellyfin },
                     coverUrl = album.coverUrl ?: root.strOrNull("coverUrl"),
                     tracks = tracks
                 )

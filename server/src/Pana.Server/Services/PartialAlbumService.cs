@@ -133,6 +133,7 @@ public sealed class PartialAlbumService
             && PanaDatabase.NormalizeKey(j.DisplayTitle) == PanaDatabase.NormalizeKey(canonical.Title));
 
         var slots = new List<AlbumTrackSlotDto>(canonical.Tracks.Count);
+        var usedOwnedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         int ownedCount = 0;
 
         foreach (var track in canonical.Tracks.OrderBy(t => t.DiscNumber).ThenBy(t => t.TrackNumber))
@@ -143,6 +144,11 @@ public sealed class PartialAlbumService
 
             match ??= ownedByTitle.GetValueOrDefault(PanaDatabase.NormalizeKey(track.Title));
             match ??= ownedBySlot.GetValueOrDefault((track.DiscNumber, track.TrackNumber));
+
+            if (match is not null && !usedOwnedIds.Add(match.ItemId))
+            {
+                match = null;
+            }
 
             if (match is not null)
             {

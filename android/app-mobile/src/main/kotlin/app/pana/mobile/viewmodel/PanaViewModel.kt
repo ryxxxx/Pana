@@ -1261,7 +1261,10 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
         val crossRefs = dao.getAllCrossRefs().groupBy { it.collectionId }
 
         val hydrated = cols.map { col ->
-            val colTracks = crossRefs[col.id].orEmpty().mapNotNull { allTracks[it.trackId]?.toDomain() }
+            val seenOwned = mutableSetOf<String>()
+            val colTracks = crossRefs[col.id].orEmpty()
+                .mapNotNull { allTracks[it.trackId]?.toDomain() }
+                .filter { t -> if (!t.isAvailableOnJellyfin) true else seenOwned.add(t.id) }
             col.toDomain(colTracks)
         }
         _uiState.update { it.copy(collections = hydrated) }

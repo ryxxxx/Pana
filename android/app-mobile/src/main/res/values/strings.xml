@@ -63,6 +63,7 @@
 
     <!-- Album & Playlist Detail -->
     <string name="detail_tracks_count">%1$d tracks</string>
+    <string name="detail_disc_header">Disc %1$d</string>
     <string name="detail_hide_missing">Hide missing</string>
     <string name="detail_showing_owned">Owned (%1$d)</string>
     <string name="detail_play">Play</string>

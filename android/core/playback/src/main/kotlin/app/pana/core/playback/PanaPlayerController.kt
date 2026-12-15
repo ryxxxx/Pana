@@ -61,6 +61,7 @@ class PanaPlayerController(context: Context) {
     private var controller: MediaController? = null
     private var pendingPlayRequest: PendingLoadRequest? = null
     private var tickerJob: Job? = null
+    private var originalContextTracks: List<Track> = emptyList()
 
     private data class PendingLoadRequest(
         val tracks: List<Track>,
@@ -86,10 +87,6 @@ class PanaPlayerController(context: Context) {
 
         override fun onPlaybackStateChanged(playbackState: Int) {
             syncFromPlayer()
-        }
-
-        override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
-            _state.update { it.copy(shuffleEnabled = shuffleModeEnabled) }
         }
 
         override fun onRepeatModeChanged(repeatMode: Int) {
@@ -123,15 +120,30 @@ class PanaPlayerController(context: Context) {
         val playable = tracks.filter { it.isAvailableOnJellyfin || hasLocalFile(it) }
         if (playable.isEmpty()) return
 
-        val startIndex = startTrackId?.let { id ->
+        originalContextTracks = playable
+
+        val rawStartIndex = startTrackId?.let { id ->
             playable.indexOfFirst { it.id == id }.takeIf { it >= 0 }
         } ?: 0
 
         val current = _state.value
-        val selected = playable[startIndex]
+        val selected = playable[rawStartIndex]
+
+        // If shuffle is already active, keep the tapped track first and shuffle the rest of the context
+        val queueToPlay: List<Track>
+        val startIndex: Int
+        if (current.shuffleEnabled && playable.size > 1) {
+            val restShuffled = playable.filterIndexed { i, _ -> i != rawStartIndex }.shuffled()
+            queueToPlay = listOf(selected) + restShuffled
+            startIndex = 0
+        } else {
+            queueToPlay = playable
+            startIndex = rawStartIndex
+        }
+
         _state.value = current.copy(
             currentTrack = selected,
-            queue = playable,
+            queue = queueToPlay,
             currentIndex = startIndex,
             isPlaying = true,
             positionMs = 0L,
@@ -139,7 +151,7 @@ class PanaPlayerController(context: Context) {
         )
 
         val request = PendingLoadRequest(
-            tracks = playable,
+            tracks = queueToPlay,
             startIndex = startIndex,
             startPositionMs = 0L,
             autoPlay = true,
@@ -164,6 +176,7 @@ class PanaPlayerController(context: Context) {
     ) {
         val playable = tracks.filter { it.isAvailableOnJellyfin || hasLocalFile(it) }
         if (playable.isEmpty()) return
+        originalContextTracks = playable
         val safeIdx = startIndex.coerceIn(0, playable.lastIndex)
         val selected = playable[safeIdx]
         val safePos = positionMs.coerceAtLeast(0L)
@@ -203,7 +216,8 @@ class PanaPlayerController(context: Context) {
         if (mediaItems.isEmpty()) return
 
         val resolvedIndex = req.startIndex.coerceIn(0, mediaItems.lastIndex)
-        mc.shuffleModeEnabled = req.shuffleEnabled
+        // Always keep Media3 linear so Up Next UI, drag reorder & context shuffle stay 1:1 in sync
+        mc.shuffleModeEnabled = false
         mc.repeatMode = toPlayerRepeatMode(req.repeatMode)
         mc.setMediaItems(mediaItems, resolvedIndex, req.startPositionMs)
         mc.prepare()
@@ -215,10 +229,50 @@ class PanaPlayerController(context: Context) {
         }
     }
 
+    /**
+     * Context-aware shuffle:
+     * - Turning Shuffle ON reshuffles all other tracks from the originating album/playlist context
+     *   into Up Next without interrupting the currently playing track.
+     * - Turning Shuffle OFF restores the original album/playlist order after the current track.
+     */
     fun toggleShuffle() {
-        val next = !_state.value.shuffleEnabled
-        _state.update { it.copy(shuffleEnabled = next) }
-        controller?.shuffleModeEnabled = next
+        val current = _state.value
+        val nextShuffle = !current.shuffleEnabled
+        val currentTrack = current.currentTrack
+        val curIdx = current.currentIndex
+
+        if (currentTrack == null || curIdx !in current.queue.indices) {
+            _state.update { it.copy(shuffleEnabled = nextShuffle) }
+            return
+        }
+
+        val context = originalContextTracks.ifEmpty { current.queue }
+        val keptPrefix = current.queue.subList(0, curIdx + 1)
+
+        val newUpcoming: List<Track> = if (nextShuffle) {
+            val others = context.filterNot { it.id == currentTrack.id }
+            others.shuffled()
+        } else {
+            val origIdx = context.indexOfFirst { it.id == currentTrack.id }
+            if (origIdx >= 0 && origIdx < context.lastIndex) {
+                context.subList(origIdx + 1, context.size)
+            } else {
+                emptyList()
+            }
+        }
+
+        val updatedQueue = keptPrefix + newUpcoming
+        _state.update { it.copy(shuffleEnabled = nextShuffle, queue = updatedQueue) }
+
+        val mc = controller ?: return
+        val removeFrom = (curIdx + 1).coerceAtMost(mc.mediaItemCount)
+        if (removeFrom < mc.mediaItemCount) {
+            mc.removeMediaItems(removeFrom, mc.mediaItemCount)
+        }
+        val upcomingItems = newUpcoming.mapNotNull { buildMediaItemOrNull(it) }
+        if (upcomingItems.isNotEmpty()) {
+            mc.addMediaItems(upcomingItems)
+        }
     }
 
     fun cycleRepeatMode() {

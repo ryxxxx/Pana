@@ -38,6 +38,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.pana.core.model.AcquisitionJob
@@ -57,6 +58,7 @@ import app.pana.mobile.viewmodel.ArtistDetailUiState
 fun ArtistScreen(
     detail: ArtistDetailUiState,
     activeJobs: List<AcquisitionJob>,
+    bottomPadding: Dp,
     onPlayAll: (List<Track>) -> Unit,
     onPlayTrack: (Track) -> Unit,
     onPlayNext: (Track) -> Unit,
@@ -76,7 +78,7 @@ fun ArtistScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(colors.bg),
-        contentPadding = PaddingValues(top = 20.dp, bottom = 148.dp)
+        contentPadding = PaddingValues(top = 20.dp, bottom = bottomPadding)
     ) {
         item {
             Column(
