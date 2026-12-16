@@ -1,9 +1,32 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.kotlin.serialization)
 }
+
+val localProps = Properties().apply {
+    val f = rootProject.file("local.properties")
+    if (f.isFile) {
+        f.inputStream().use { load(it) }
+    }
+}
+
+val releaseStorePath = localProps.getProperty("pana.keystore.file")
+    ?: System.getenv("PANA_KEYSTORE_PATH")
+val releaseStoreFile = releaseStorePath?.let { rootProject.file(it) }?.takeIf { it.isFile }
+val releaseStorePassword = localProps.getProperty("pana.keystore.password")
+    ?: System.getenv("PANA_KEYSTORE_PASSWORD")
+val releaseKeyAlias = localProps.getProperty("pana.key.alias")
+    ?: System.getenv("PANA_KEY_ALIAS")
+val releaseKeyPassword = localProps.getProperty("pana.key.password")
+    ?: System.getenv("PANA_KEY_PASSWORD")
+    ?: releaseStorePassword
+val hasReleaseSigning = releaseStoreFile != null &&
+    !releaseStorePassword.isNullOrBlank() &&
+    !releaseKeyAlias.isNullOrBlank()
 
 android {
     namespace = "app.pana.mobile"
@@ -17,8 +40,25 @@ android {
         versionName = "0.1.0"
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = releaseStoreFile
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
+            }
+        }
+    }
+
     buildTypes {
         release {
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(
