@@ -107,59 +107,50 @@ class PanaApiSerializationTest {
     }
 
     @Test
-    fun security_transportPolicyBlocksPublicCleartextAndBypassEncodings() {
-        // Public HTTPS is always permitted
-        assertTrue(PanaApiClient.isTransportAllowed("https://music.example.com", requireHttpsEverywhere = false))
-        assertTrue(PanaApiClient.isTransportAllowed("https://music.example.com:8443", requireHttpsEverywhere = true))
+    fun security_transportPolicyStrictlyRequiresHttpsEverywhere() {
+        // HTTPS with valid host/IP is permitted
+        assertTrue(PanaApiClient.isTransportAllowed("https://music.example.com"))
+        assertTrue(PanaApiClient.isTransportAllowed("https://music.example.com:8443"))
+        assertTrue(PanaApiClient.isTransportAllowed("https://192.168.1.50:8920"))
+        assertTrue(PanaApiClient.isTransportAllowed("https://box.tail1234.ts.net"))
+        assertTrue(PanaApiClient.isTransportAllowed("https://[fd7a:115c:a1e0::5]:8920"))
 
-        // Public HTTP is unconditionally blocked
-        assertFalse(PanaApiClient.isTransportAllowed("http://music.example.com:8096", requireHttpsEverywhere = false))
-        assertFalse(PanaApiClient.isTransportAllowed("http://8.8.8.8:8096", requireHttpsEverywhere = false))
-        assertFalse(PanaApiClient.isTransportAllowed("http://[2606:4700:4700::1111]:8096", requireHttpsEverywhere = false))
-
-        // Octal, hex, decimal integer IP & out-of-range octet tricks are blocked
-        assertFalse(PanaApiClient.isTransportAllowed("http://012.0.0.1:8096", requireHttpsEverywhere = false))
-        assertFalse(PanaApiClient.isTransportAllowed("http://0xd83ad38e:8096", requireHttpsEverywhere = false))
-        assertFalse(PanaApiClient.isTransportAllowed("http://2130706433:8096", requireHttpsEverywhere = false))
-        assertFalse(PanaApiClient.isTransportAllowed("http://192.168.999.1:8096", requireHttpsEverywhere = false))
-
-        // Private LAN, loopback, and Tailscale HTTP are allowed by default
-        assertTrue(PanaApiClient.isTransportAllowed("http://192.168.1.50:8096", requireHttpsEverywhere = false))
-        assertTrue(PanaApiClient.isTransportAllowed("http://10.0.0.12:8096", requireHttpsEverywhere = false))
-        assertTrue(PanaApiClient.isTransportAllowed("http://172.20.4.2:8096", requireHttpsEverywhere = false))
-        assertTrue(PanaApiClient.isTransportAllowed("http://100.88.12.4:8096", requireHttpsEverywhere = false))
-        assertTrue(PanaApiClient.isTransportAllowed("http://jellyfin.local:8096", requireHttpsEverywhere = false))
-        assertTrue(PanaApiClient.isTransportAllowed("http://box.tail1234.ts.net:8096", requireHttpsEverywhere = false))
-        assertTrue(PanaApiClient.isTransportAllowed("http://[::1]:8096", requireHttpsEverywhere = false))
-        assertTrue(PanaApiClient.isTransportAllowed("http://[fd7a:115c:a1e0::5]:8096", requireHttpsEverywhere = false))
-
-        // Strict "Require HTTPS Everywhere" mode blocks even LAN/Tailscale/loopback HTTP
-        assertFalse(PanaApiClient.isTransportAllowed("http://192.168.1.50:8096", requireHttpsEverywhere = true))
-        assertFalse(PanaApiClient.isTransportAllowed("http://100.88.12.4:8096", requireHttpsEverywhere = true))
-        assertFalse(PanaApiClient.isTransportAllowed("http://localhost:8096", requireHttpsEverywhere = true))
-        assertTrue(PanaApiClient.isTransportAllowed("https://192.168.1.50:8920", requireHttpsEverywhere = true))
+        // All cleartext HTTP (public, private LAN, Tailscale, loopback, and IP bypass tricks) is blocked
+        assertFalse(PanaApiClient.isTransportAllowed("http://music.example.com:8096"))
+        assertFalse(PanaApiClient.isTransportAllowed("http://8.8.8.8:8096"))
+        assertFalse(PanaApiClient.isTransportAllowed("http://[2606:4700:4700::1111]:8096"))
+        assertFalse(PanaApiClient.isTransportAllowed("http://012.0.0.1:8096"))
+        assertFalse(PanaApiClient.isTransportAllowed("http://0xd83ad38e:8096"))
+        assertFalse(PanaApiClient.isTransportAllowed("http://2130706433:8096"))
+        assertFalse(PanaApiClient.isTransportAllowed("http://192.168.1.50:8096"))
+        assertFalse(PanaApiClient.isTransportAllowed("http://10.0.0.12:8096"))
+        assertFalse(PanaApiClient.isTransportAllowed("http://172.20.4.2:8096"))
+        assertFalse(PanaApiClient.isTransportAllowed("http://100.88.12.4:8096"))
+        assertFalse(PanaApiClient.isTransportAllowed("http://jellyfin.local:8096"))
+        assertFalse(PanaApiClient.isTransportAllowed("http://box.tail1234.ts.net:8096"))
+        assertFalse(PanaApiClient.isTransportAllowed("http://localhost:8096"))
+        assertFalse(PanaApiClient.isTransportAllowed("http://[::1]:8096"))
+        assertFalse(PanaApiClient.isTransportAllowed("http://[fd7a:115c:a1e0::5]:8096"))
     }
 
     @Test
-    fun security_hardenedHttpClientRejectsPublicCleartextBeforeSocketOpenAndUpgradesArtwork() {
-        val strictClient = PanaApiClient.buildHardenedHttpClient(requireHttpsProvider = { false })
-        val blockedReq = Request.Builder()
-            .url("http://jellyfin.public-example.invalid/System/Info/Public")
-            .get()
-            .build()
-
-        val err = assertThrows(IOException::class.java) {
-            strictClient.newCall(blockedReq).execute()
+    fun security_hardenedHttpClientRejectsAllCleartextBeforeSocketOpenAndUpgradesArtwork() {
+        val strictClient = PanaApiClient.buildHardenedHttpClient()
+        for (cleartextUrl in listOf(
+            "http://jellyfin.public-example.invalid/System/Info/Public",
+            "http://192.168.1.50:8096/System/Info/Public",
+            "http://localhost:8096/System/Info/Public"
+        )) {
+            val blockedReq = Request.Builder().url(cleartextUrl).get().build()
+            val err = assertThrows(IOException::class.java) {
+                strictClient.newCall(blockedReq).execute()
+            }
+            assertTrue(err.message.orEmpty().contains("https:// required"))
         }
-        assertTrue(err.message.orEmpty().contains("https:// required"))
 
         assertEquals(
             "https://coverartarchive.org/release-group/abc/front-500",
             PanaApiClient.upgradeExternalHttpsUrl("http://coverartarchive.org/release-group/abc/front-500")
-        )
-        assertEquals(
-            "http://192.168.1.50:8096/Items/1/Images/Primary",
-            PanaApiClient.upgradeExternalHttpsUrl("http://192.168.1.50:8096/Items/1/Images/Primary")
         )
     }
 }

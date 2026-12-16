@@ -7,6 +7,7 @@ import android.os.Handler
 import android.os.Looper
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
@@ -34,8 +35,7 @@ data class PlaybackState(
     val isPlaying: Boolean = false,
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
-    val shuffleEnabled: Boolean = false,
-    val audioSessionId: Int = 0
+    val shuffleEnabled: Boolean = false
 ) {
     val progressFraction: Float
         get() = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
@@ -57,6 +57,7 @@ class PanaPlayerController(context: Context) {
     private var pendingPlayRequest: PendingLoadRequest? = null
     private var tickerJob: Job? = null
     private var originalContextTracks: List<Track> = emptyList()
+    private var lastErrorRecoveryTrackId: String? = null
 
     private data class PendingLoadRequest(
         val tracks: List<Track>,
@@ -71,8 +72,11 @@ class PanaPlayerController(context: Context) {
 
     private val listener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
-            _state.update { it.copy(isPlaying = isPlaying) }
-            if (isPlaying) startPositionTicker() else stopPositionTicker()
+            syncFromPlayer()
+        }
+
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            syncFromPlayer()
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
@@ -80,7 +84,22 @@ class PanaPlayerController(context: Context) {
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
+            if (playbackState == Player.STATE_READY) {
+                lastErrorRecoveryTrackId = null
+            }
             syncFromPlayer()
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
+            val mc = controller ?: return
+            val currentId = mc.currentMediaItem?.mediaId
+            if (mc.playWhenReady && mc.mediaItemCount > 0 && currentId != null && currentId != lastErrorRecoveryTrackId) {
+                lastErrorRecoveryTrackId = currentId
+                mc.prepare()
+                mc.play()
+            } else {
+                syncFromPlayer()
+            }
         }
     }
 
@@ -93,8 +112,6 @@ class PanaPlayerController(context: Context) {
                 runCatching { future.get() }.onSuccess { mc ->
                     controller = mc
                     mc.addListener(listener)
-                    val sessionAudioId = mc.sessionExtras.getInt(PanaPlaybackService.EXTRA_AUDIO_SESSION_ID, 0)
-                    _state.update { it.copy(audioSessionId = sessionAudioId) }
                     val pending = pendingPlayRequest
                     if (pending != null) {
                         pendingPlayRequest = null
@@ -315,14 +332,23 @@ class PanaPlayerController(context: Context) {
         }
     }
 
+    private fun isActivelyPlaying(mc: MediaController): Boolean =
+        mc.isPlaying || (mc.playWhenReady && mc.playbackState == Player.STATE_BUFFERING)
+
     fun togglePlayPause() {
         val mc = controller ?: return
-        if (mc.isPlaying) {
+        if (isActivelyPlaying(mc)) {
             mc.pause()
         } else {
             mc.volume = 1f
+            if (mc.playbackState == Player.STATE_IDLE) {
+                mc.prepare()
+            } else if (mc.playbackState == Player.STATE_ENDED) {
+                mc.seekTo(mc.currentMediaItemIndex.coerceAtLeast(0), 0L)
+            }
             mc.play()
         }
+        syncFromPlayer()
     }
 
     fun pause() {
@@ -354,25 +380,41 @@ class PanaPlayerController(context: Context) {
             mc.stop()
             mc.clearMediaItems()
         }
-        _state.update { PlaybackState(audioSessionId = it.audioSessionId) }
+        _state.value = PlaybackState()
     }
 
     fun skipNext() {
         val mc = controller ?: return
+        if (mc.mediaItemCount == 0) return
+        mc.volume = 1f
         if (mc.hasNextMediaItem()) {
             mc.seekToNextMediaItem()
-        } else if (mc.mediaItemCount > 0) {
+        } else {
             mc.seekTo(0, 0L)
         }
+        if (mc.playbackState == Player.STATE_IDLE) {
+            mc.prepare()
+        }
+        mc.play()
+        syncFromPlayer()
     }
 
     fun skipPrevious() {
         val mc = controller ?: return
+        if (mc.mediaItemCount == 0) return
+        mc.volume = 1f
         if (mc.currentPosition > 3500L) {
             mc.seekTo(0L)
         } else if (mc.hasPreviousMediaItem()) {
             mc.seekToPreviousMediaItem()
+        } else {
+            mc.seekTo(0L)
         }
+        if (mc.playbackState == Player.STATE_IDLE) {
+            mc.prepare()
+        }
+        mc.play()
+        syncFromPlayer()
     }
 
     fun seekTo(positionMs: Long) {
@@ -386,7 +428,11 @@ class PanaPlayerController(context: Context) {
         if (index !in current.queue.indices) return
         val mc = controller ?: return
         if (index < mc.mediaItemCount) {
+            mc.volume = 1f
             mc.seekTo(index, 0L)
+            if (mc.playbackState == Player.STATE_IDLE) {
+                mc.prepare()
+            }
             mc.play()
             syncFromPlayer()
         }
@@ -445,17 +491,18 @@ class PanaPlayerController(context: Context) {
         val idx = mc.currentMediaItemIndex
         val duration = mc.duration.takeIf { it > 0L } ?: _state.value.queue.getOrNull(idx)?.durationMs ?: 0L
         val pos = mc.currentPosition.coerceAtLeast(0L)
+        val playing = isActivelyPlaying(mc)
         _state.update { s ->
             val resolvedTrack = s.queue.getOrNull(idx) ?: s.currentTrack
             s.copy(
                 currentIndex = idx,
                 currentTrack = resolvedTrack,
-                isPlaying = mc.isPlaying,
+                isPlaying = playing,
                 positionMs = pos,
                 durationMs = duration
             )
         }
-        if (mc.isPlaying) startPositionTicker()
+        if (playing) startPositionTicker() else stopPositionTicker()
     }
 
     private fun startPositionTicker() {
@@ -465,13 +512,15 @@ class PanaPlayerController(context: Context) {
                 val mc = controller
                 if (mc != null) {
                     val dur = mc.duration.takeIf { it > 0L } ?: _state.value.durationMs
+                    val playing = isActivelyPlaying(mc)
                     _state.update {
                         it.copy(
                             positionMs = mc.currentPosition.coerceAtLeast(0L),
                             durationMs = dur,
-                            isPlaying = mc.isPlaying
+                            isPlaying = playing
                         )
                     }
+                    if (!playing) break
                 }
                 delay(500L)
             }

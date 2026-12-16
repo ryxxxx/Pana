@@ -56,7 +56,6 @@ class MainActivity : ComponentActivity() {
             val okHttp = PanaApiClient.buildHardenedHttpClient(
                 connectTimeoutSec = 10,
                 readTimeoutSec = 20,
-                requireHttpsProvider = { SecureSessionStore.isHttpsRequiredEverywhere(appCtx) },
                 extraInterceptor = okhttp3.Interceptor { chain ->
                     val original = chain.request()
                     val session = SecureSessionStore.readSession(appCtx)

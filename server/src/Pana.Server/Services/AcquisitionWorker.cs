@@ -321,7 +321,7 @@ public sealed class AcquisitionWorker : BackgroundService
                             ReleaseYear = m.ReleaseYear ?? req.ReleaseYear
                         },
                         audioSettings,
-                        trackNumber: (uint)(i + 1),
+                        trackNumber: m.TrackNumber is > 0 ? (uint)m.TrackNumber.Value : (uint)(i + 1),
                         updateFailureOnJob: false,
                         coverBytes,
                         coverMime,
@@ -359,12 +359,9 @@ public sealed class AcquisitionWorker : BackgroundService
             foreach (var folder in folders.Take(3))
             {
                 enqueued.Clear();
-                foreach (var file in folder.Files)
+                if (await _slskd.EnqueueDownloadsBatchAsync(folder.Username, folder.Files, ct))
                 {
-                    if (await _slskd.EnqueueDownloadAsync(file, ct)) enqueued.Add(file);
-                }
-                if (enqueued.Count > 0)
-                {
+                    enqueued.AddRange(folder.Files);
                     chosenFolder = folder;
                     break;
                 }
@@ -401,9 +398,13 @@ public sealed class AcquisitionWorker : BackgroundService
             f.Username, f.Filename, f.SizeBytes, f.BitRate, f.LengthSeconds, f.Score, f.HasFreeSlot, f.UploadSpeed)).ToList();
 
         var enqueued = new List<SlskdCandidate>();
-        foreach (var file in candidates)
+        foreach (var peerGroup in candidates.GroupBy(c => c.Username, StringComparer.OrdinalIgnoreCase))
         {
-            if (await _slskd.EnqueueDownloadAsync(file, ct)) enqueued.Add(file);
+            var batch = peerGroup.ToList();
+            if (await _slskd.EnqueueDownloadsBatchAsync(peerGroup.Key, batch, ct))
+            {
+                enqueued.AddRange(batch);
+            }
         }
 
         if (enqueued.Count == 0)
@@ -534,7 +535,8 @@ public sealed class AcquisitionWorker : BackgroundService
             ? await _lyrics.TryFetchCoverArtBytesAsync(req.MusicBrainzReleaseGroupId, ct)
             : (null, null);
 
-        var importedPath = await TryAcquireTrackFileAsync(jobId, req, audioSettings, trackNumber: 0, updateFailureOnJob: true, coverBytes, coverMime, ct);
+        var resolvedTrackNum = req.TrackNumber is > 0 ? (uint)req.TrackNumber.Value : 0u;
+        var importedPath = await TryAcquireTrackFileAsync(jobId, req, audioSettings, trackNumber: resolvedTrackNum, updateFailureOnJob: true, coverBytes, coverMime, ct);
         if (importedPath is null) return false;
 
         await _db.UpdateJobStateAsync(jobId, AcquisitionState.Importing, 95, "Scanning new track into Jellyfin", ct: ct);
@@ -634,7 +636,7 @@ public sealed class AcquisitionWorker : BackgroundService
                     Title: req.Title,
                     Artist: req.Artist,
                     Album: req.AlbumTitle ?? "Singles",
-                    DiscNumber: 1,
+                    DiscNumber: req.DiscNumber is > 0 ? (uint)req.DiscNumber.Value : 1u,
                     TrackNumber: trackNumber,
                     MusicBrainzReleaseGroupId: req.MusicBrainzReleaseGroupId,
                     MusicBrainzRecordingId: req.MusicBrainzRecordingId,

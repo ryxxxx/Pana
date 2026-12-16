@@ -3,7 +3,6 @@ package app.pana.core.playback
 import android.app.PendingIntent
 import android.content.Intent
 import android.net.Uri
-import android.os.Bundle
 import android.os.Process
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
@@ -48,11 +47,7 @@ import java.io.File
 class PanaPlaybackService : MediaLibraryService() {
     private var mediaLibrarySession: MediaLibrarySession? = null
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val api by lazy {
-        PanaApiClient(
-            requireHttpsEverywhereProvider = { SecureSessionStore.isHttpsRequiredEverywhere(this) }
-        )
-    }
+    private val api by lazy { PanaApiClient() }
 
     @OptIn(UnstableApi::class)
     override fun onCreate() {
@@ -86,12 +81,7 @@ class PanaPlaybackService : MediaLibraryService() {
             )
         }
 
-        val extras = Bundle().apply {
-            putInt(EXTRA_AUDIO_SESSION_ID, player.audioSessionId)
-        }
-
         val builder = MediaLibrarySession.Builder(this, player, PanaLibraryCallback())
-            .setSessionExtras(extras)
         if (sessionActivity != null) {
             builder.setSessionActivity(sessionActivity)
         }
@@ -150,9 +140,8 @@ class PanaPlaybackService : MediaLibraryService() {
 
         override fun open(dataSpec: DataSpec): Long {
             val scheme = dataSpec.uri.scheme?.lowercase()
-            if (scheme == "http" || scheme == "https") {
-                val requireHttps = SecureSessionStore.isHttpsRequiredEverywhere(context)
-                PanaApiClient.enforceTransportAllowed(dataSpec.uri.toString(), requireHttps)
+            if (scheme != "file" && scheme != "content") {
+                PanaApiClient.enforceTransportAllowed(dataSpec.uri.toString())
             }
             val session = SecureSessionStore.readSession(context)
             val httpFactory = DefaultHttpDataSource.Factory()
@@ -160,7 +149,7 @@ class PanaPlaybackService : MediaLibraryService() {
                 .setConnectTimeoutMs(15_000)
                 .setReadTimeoutMs(30_000)
 
-            if ((scheme == "http" || scheme == "https") &&
+            if (scheme == "https" &&
                 session != null &&
                 session.accessToken.isNotBlank() &&
                 PanaApiClient.isSameOrigin(dataSpec.uri.toString(), session.serverUrl)
@@ -402,8 +391,6 @@ class PanaPlaybackService : MediaLibraryService() {
     }
 
     companion object {
-        const val EXTRA_AUDIO_SESSION_ID = "pana_audio_session_id"
-
         private const val NODE_ROOT = "pana_root"
         private const val NODE_FAVOURITES = "pana_node_favourites"
         private const val NODE_PLAYLISTS = "pana_node_playlists"

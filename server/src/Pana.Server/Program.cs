@@ -335,6 +335,34 @@ api.MapPost("/playlists/import", async (
     }
 }).RequireRateLimiting("mutations");
 
+api.MapPost("/playlists/{playlistId}/cover", async (
+    string playlistId,
+    PlaylistCoverUploadRequest request,
+    HttpContext ctx,
+    IJellyfinClient jellyfin,
+    CancellationToken ct) =>
+{
+    if (!PanaSecurity.IsSafeIdentifier(playlistId))
+        return Results.BadRequest(new { error = "Invalid playlist identifier." });
+
+    if (!PanaSecurity.TryDecodeVerifiedJpeg(request?.JpegBase64, maxBytes: 5 * 1024 * 1024, out var jpegBytes))
+        return Results.BadRequest(new { error = "Payload must be a valid JPEG image up to 5 MB." });
+
+    var userId = PanaSecurity.GetTrustedUserId(ctx);
+    var isAdmin = PanaSecurity.IsTrustedAdmin(ctx);
+    if (!isAdmin && string.IsNullOrWhiteSpace(userId))
+        return Results.StatusCode(StatusCodes.Status403Forbidden);
+
+    var (status, primaryTag) = await jellyfin.UpdatePlaylistCoverAsync(playlistId, userId, isAdmin, jpegBytes, ct);
+    return status switch
+    {
+        PlaylistCoverUpdateResult.Updated => Results.Ok(new { updated = true, primaryImageTag = primaryTag }),
+        PlaylistCoverUpdateResult.NotFound => Results.NotFound(new { error = "Playlist not found." }),
+        PlaylistCoverUpdateResult.Forbidden => Results.StatusCode(StatusCodes.Status403Forbidden),
+        _ => Results.StatusCode(StatusCodes.Status502BadGateway)
+    };
+}).RequireRateLimiting("mutations");
+
 api.MapGet("/settings/audio", async (PanaDatabase db, IOptions<PanaOptions> opts, CancellationToken ct) =>
 {
     var settings = await db.GetAudioSettingsAsync(opts.Value.Audio, ct);
@@ -401,6 +429,48 @@ public static class PanaSecurity
     {
         var clean = codec?.Trim().ToLowerInvariant();
         return !string.IsNullOrWhiteSpace(clean) && AllowedCodecs.Contains(clean) ? clean : "opus";
+    }
+
+    public static bool IsSafeIdentifier(string? id)
+    {
+        if (string.IsNullOrWhiteSpace(id) || id.Length > 64) return false;
+        foreach (var ch in id)
+        {
+            if (!char.IsLetterOrDigit(ch) && ch is not '-' and not '_')
+                return false;
+        }
+        return true;
+    }
+
+    public static bool TryDecodeVerifiedJpeg(string? base64, int maxBytes, out byte[] jpegBytes)
+    {
+        jpegBytes = [];
+        if (string.IsNullOrWhiteSpace(base64)) return false;
+
+        var trimmed = base64.Trim();
+        // Base64 expands by ~4/3; reject oversized strings before allocation
+        var maxBase64Chars = ((long)maxBytes * 4 / 3) + 64;
+        if (trimmed.Length > maxBase64Chars) return false;
+
+        byte[] decoded;
+        try
+        {
+            decoded = Convert.FromBase64String(trimmed);
+        }
+        catch (FormatException)
+        {
+            return false;
+        }
+
+        if (decoded.Length < 16 || decoded.Length > maxBytes)
+            return false;
+
+        // Verify JPEG SOI + marker (FF D8 FF)
+        if (decoded[0] != 0xFF || decoded[1] != 0xD8 || decoded[2] != 0xFF)
+            return false;
+
+        jpegBytes = decoded;
+        return true;
     }
 }
 

@@ -4,6 +4,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.ContentTransform
+import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -62,7 +63,6 @@ import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.Equalizer
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
@@ -105,12 +105,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
@@ -133,6 +133,7 @@ import app.pana.core.model.MusicCollection
 import app.pana.core.model.OfflineDownloadMode
 import app.pana.core.model.SMART_FAVOURITES_PLAYLIST_ID
 import app.pana.core.model.Track
+import app.pana.core.network.PanaApiClient
 import app.pana.mobile.R
 import app.pana.mobile.ui.components.PanaActionSheet
 import app.pana.mobile.ui.components.PanaArtwork
@@ -140,7 +141,6 @@ import app.pana.mobile.ui.components.PanaCarouselCard
 import app.pana.mobile.ui.components.PanaFloatingBottomChrome
 import app.pana.mobile.ui.components.PanaInteractiveRow
 import app.pana.mobile.ui.components.PanaSectionHeader
-import app.pana.mobile.ui.components.PanaTopHeader
 import app.pana.mobile.ui.components.RowActionMenu
 import app.pana.mobile.ui.components.SheetActionItem
 import app.pana.mobile.ui.components.SwipeActionSpec
@@ -156,16 +156,17 @@ import app.pana.mobile.viewmodel.PanaUiState
 import app.pana.mobile.viewmodel.PanaViewModel
 import app.pana.mobile.viewmodel.ServerDeleteTarget
 import app.pana.mobile.viewmodel.SleepTimerMode
-import kotlinx.coroutines.launch
 import java.util.Locale
 
 @Composable
 fun PanaApp(viewModel: PanaViewModel) {
     val state by viewModel.uiState.collectAsState()
     var showNowPlaying by remember { mutableStateOf(false) }
+    var nowPlayingOpenFraction by remember { mutableFloatStateOf(0f) }
+    var miniArtOriginInRoot by remember { mutableStateOf<Offset?>(null) }
+    var miniArtSizePx by remember { mutableStateOf<Float?>(null) }
     var activeActionMenu by remember { mutableStateOf<RowActionMenu?>(null) }
     val snackbarHostState = remember { SnackbarHostState() }
-    val scope = rememberCoroutineScope()
 
     LaunchedEffect(state.snackbarMessage) {
         state.snackbarMessage?.let {
@@ -185,7 +186,6 @@ fun PanaApp(viewModel: PanaViewModel) {
                 onboarding = state.onboarding,
                 onServerUrlChanged = viewModel::onServerUrlChanged,
                 onProbeServerNow = viewModel::probeServerNow,
-                onAllowLanHttp = { viewModel.setRequireHttpsEverywhere(false) },
                 onContinueToAuth = viewModel::proceedToAuthStep,
                 onBackToServer = viewModel::backToServerUrlStep,
                 onSwitchAuthMethod = viewModel::switchAuthMethod,
@@ -228,9 +228,32 @@ fun PanaApp(viewModel: PanaViewModel) {
         val ctx = LocalContext.current
         val panaConnect = state.session?.panaConnectAvailable == true
 
-        val launchEqualizer = {
-            openSystemEqualizer(ctx, state.playback.audioSessionId) {
-                scope.launch { snackbarHostState.showSnackbar(ctx.getString(R.string.msg_equalizer_unavailable)) }
+        val navigateToArtists: (List<String>, String, String?) -> Unit = { artistsList, subtitleText, cover ->
+            val distinct = artistsList
+                .map { it.trim() }
+                .filter { it.isNotBlank() }
+                .distinctBy { it.lowercase() }
+            when {
+                distinct.size == 1 -> {
+                    showNowPlaying = false
+                    viewModel.openArtist(distinct.first())
+                }
+                distinct.size > 1 -> {
+                    activeActionMenu = RowActionMenu(
+                        title = ctx.getString(R.string.artists_picker_title),
+                        subtitle = subtitleText,
+                        coverUrl = cover,
+                        actions = distinct.map { artistName ->
+                            SheetActionItem(
+                                label = artistName,
+                                icon = Icons.Rounded.Person
+                            ) {
+                                showNowPlaying = false
+                                viewModel.openArtist(artistName)
+                            }
+                        }
+                    )
+                }
             }
         }
 
@@ -289,7 +312,9 @@ fun PanaApp(viewModel: PanaViewModel) {
                         )
                     }
                     if (!col.artist.isNullOrBlank()) {
-                        add(SheetActionItem(ctx.getString(R.string.action_go_to_artist), Icons.Rounded.Person) { viewModel.openArtist(col.artist!!) })
+                        add(SheetActionItem(ctx.getString(R.string.action_go_to_artist), Icons.Rounded.Person) {
+                            navigateToArtists(PanaApiClient.splitArtistsList(col.artist!!), col.title, col.coverUrl)
+                        })
                     }
                     if (panaConnect && col.kind == CollectionKind.ALBUM) {
                         if (col.missingTrackCount > 0 || col.ownedTrackCount == 0) {
@@ -375,12 +400,6 @@ fun PanaApp(viewModel: PanaViewModel) {
                                     highlight = state.sleepTimerMode != SleepTimerMode.OFF
                                 ) { viewModel.openSleepTimerSheet(true) }
                             )
-                            add(
-                                SheetActionItem(
-                                    label = ctx.getString(R.string.action_equalizer),
-                                    icon = Icons.Rounded.Equalizer
-                                ) { launchEqualizer() }
-                            )
                         }
                         if (parentCollection?.kind == CollectionKind.PLAYLIST && parentCollection.id != SMART_FAVOURITES_PLAYLIST_ID && !parentCollection.id.startsWith("imp_") && !track.playlistItemId.isNullOrBlank()) {
                             add(SheetActionItem(ctx.getString(R.string.action_remove_from_playlist), Icons.Rounded.DeleteOutline) {
@@ -395,17 +414,13 @@ fun PanaApp(viewModel: PanaViewModel) {
                         }
                     }
                     val creditedArtists = track.allArtists
-                    if (creditedArtists.size > 1) {
-                        creditedArtists.take(2).forEach { artistName ->
-                            add(SheetActionItem("${ctx.getString(R.string.action_go_to_artist)}: $artistName", Icons.Rounded.Person) {
-                                showNowPlaying = false
-                                viewModel.openArtist(artistName)
-                            })
-                        }
-                    } else if (track.artist.isNotBlank()) {
+                    if (creditedArtists.isNotEmpty()) {
                         add(SheetActionItem(ctx.getString(R.string.action_go_to_artist), Icons.Rounded.Person) {
-                            showNowPlaying = false
-                            viewModel.openArtist(track.artist)
+                            navigateToArtists(
+                                creditedArtists,
+                                track.title,
+                                track.coverUrl ?: parentCollection?.coverUrl
+                            )
                         })
                     }
                     val targetAlbumId = track.albumId
@@ -473,72 +488,91 @@ fun PanaApp(viewModel: PanaViewModel) {
                             scaleY = parentScale
                         }
                 ) {
-                    var zCounter by remember { mutableFloatStateOf(1f) }
-                    AnimatedContent(
-                        targetState = state.activeTab,
-                        transitionSpec = {
-                            zCounter += 1f
-                            val dir = if (targetState.ordinal > initialState.ordinal) 1 else -1
-                            val enter = fadeIn(tween(170, easing = FastOutSlowInEasing)) +
-                                slideInHorizontally(tween(170, easing = FastOutSlowInEasing)) { dir * (it / 20) }
-                            val exit = fadeOut(tween(durationMillis = 1, delayMillis = 170))
-                            ContentTransform(
-                                targetContentEnter = enter,
-                                initialContentExit = exit,
-                                targetContentZIndex = zCounter
-                            )
-                        },
-                        label = "pana_tab_glide"
-                    ) { tab ->
-                        saveableHolder.SaveableStateProvider(key = tab.name) {
-                            Box(modifier = Modifier.fillMaxSize().background(colors.bg)) {
-                                when (tab) {
-                                    PanaTab.HOME -> HomeScreen(
-                                        state = state,
-                                        bottomPadding = listBottomPadding,
-                                        onRefresh = viewModel::refreshLibraryNow,
-                                        onOpenSettings = { viewModel.openSettings(true) },
-                                        onOpenCollection = { col -> viewModel.openCollection(col.id, col) },
-                                        onOpenRemoteAlbum = viewModel::openRemoteAlbum,
-                                        onOpenActivitySheet = { viewModel.openActivitySheet(true) },
-                                        onLongPressCollection = openCollectionMenu
-                                    )
+                    val userInitial = state.session?.username?.firstOrNull()?.uppercaseChar()?.toString() ?: "U"
 
-                                    PanaTab.SEARCH -> SearchScreen(
-                                        state = state,
-                                        bottomPadding = listBottomPadding,
-                                        onQueryChanged = viewModel::onSearchQueryChanged,
-                                        onRecordSearch = viewModel::recordSearchQuery,
-                                        onRemoveRecentSearch = viewModel::removeRecentSearch,
-                                        onClearRecentSearches = viewModel::clearRecentSearches,
-                                        onOpenArtist = viewModel::openArtist,
-                                        onOpenCollection = { col -> viewModel.openCollection(col.id, col) },
-                                        onOpenRemoteAlbum = viewModel::openRemoteAlbum,
-                                        onEnqueueCollection = viewModel::enqueueCollection,
-                                        onTogglePinCollection = viewModel::togglePinCollection,
-                                        onPlayLocalTrack = viewModel::playSingleTrack,
-                                        onPlayNext = viewModel::playTrackNext,
-                                        onAddToQueue = viewModel::addTrackToQueue,
-                                        onRequestRemoteTrack = viewModel::requestMissingTrack,
-                                        onLongPressTrack = { track -> openTrackMenu(track, null, false) },
-                                        onLongPressAlbum = openCollectionMenu
-                                    )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(colors.bg)
+                    ) {
+                        PanaStationaryTabHeader(
+                            activeTab = state.activeTab,
+                            userInitial = userInitial,
+                            activeJobsCount = state.activeJobs.size,
+                            onOpenActivitySheet = { viewModel.openActivitySheet(true) },
+                            onOpenSettings = { viewModel.openSettings(true) }
+                        )
 
-                                    PanaTab.LIBRARY -> LibraryScreen(
-                                        state = state,
-                                        bottomPadding = listBottomPadding,
-                                        onRefresh = viewModel::refreshLibraryNow,
-                                        onCycleSort = viewModel::cycleLibrarySortMode,
-                                        onOpenCollection = viewModel::openCollection,
-                                        onOpenSettings = { viewModel.openSettings(true) },
-                                        onEnqueueCollection = viewModel::enqueueCollection,
-                                        onTogglePinCollection = viewModel::togglePinCollection,
-                                        onRefreshRequests = viewModel::refreshAcquisitionJobs,
-                                        onRetryJob = viewModel::retryFailedJob,
-                                        onCancelOrDismissJob = viewModel::cancelOrDismissJob,
-                                        onClearFinishedJobs = viewModel::clearFinishedJobs,
-                                        onLongPressCollection = openCollectionMenu
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                        ) {
+                            var zCounter by remember { mutableFloatStateOf(1f) }
+                            AnimatedContent(
+                                targetState = state.activeTab,
+                                transitionSpec = {
+                                    zCounter += 1f
+                                    val dir = if (targetState.ordinal > initialState.ordinal) 1 else -1
+                                    val enter = fadeIn(tween(170, easing = FastOutSlowInEasing)) +
+                                        slideInHorizontally(tween(170, easing = FastOutSlowInEasing)) { dir * (it / 20) }
+                                    val exit = fadeOut(tween(durationMillis = 1, delayMillis = 170))
+                                    ContentTransform(
+                                        targetContentEnter = enter,
+                                        initialContentExit = exit,
+                                        targetContentZIndex = zCounter
                                     )
+                                },
+                                label = "pana_tab_glide"
+                            ) { tab ->
+                                saveableHolder.SaveableStateProvider(key = tab.name) {
+                                    Box(modifier = Modifier.fillMaxSize().background(colors.bg)) {
+                                        when (tab) {
+                                            PanaTab.HOME -> HomeScreen(
+                                                state = state,
+                                                bottomPadding = listBottomPadding,
+                                                onRefresh = viewModel::refreshLibraryNow,
+                                                onOpenCollection = { col -> viewModel.openCollection(col.id, col) },
+                                                onOpenRemoteAlbum = viewModel::openRemoteAlbum,
+                                                onLongPressCollection = openCollectionMenu
+                                            )
+
+                                            PanaTab.SEARCH -> SearchScreen(
+                                                state = state,
+                                                bottomPadding = listBottomPadding,
+                                                onQueryChanged = viewModel::onSearchQueryChanged,
+                                                onRecordSearch = viewModel::recordSearchQuery,
+                                                onRemoveRecentSearch = viewModel::removeRecentSearch,
+                                                onClearRecentSearches = viewModel::clearRecentSearches,
+                                                onOpenArtist = viewModel::openArtist,
+                                                onOpenCollection = { col -> viewModel.openCollection(col.id, col) },
+                                                onOpenRemoteAlbum = viewModel::openRemoteAlbum,
+                                                onEnqueueCollection = viewModel::enqueueCollection,
+                                                onTogglePinCollection = viewModel::togglePinCollection,
+                                                onPlayLocalTrack = viewModel::playSingleTrack,
+                                                onPlayNext = viewModel::playTrackNext,
+                                                onAddToQueue = viewModel::addTrackToQueue,
+                                                onRequestRemoteTrack = viewModel::requestMissingTrack,
+                                                onLongPressTrack = { track -> openTrackMenu(track, null, false) },
+                                                onLongPressAlbum = openCollectionMenu
+                                            )
+
+                                            PanaTab.LIBRARY -> LibraryScreen(
+                                                state = state,
+                                                bottomPadding = listBottomPadding,
+                                                onRefresh = viewModel::refreshLibraryNow,
+                                                onCycleSort = viewModel::cycleLibrarySortMode,
+                                                onOpenCollection = viewModel::openCollection,
+                                                onEnqueueCollection = viewModel::enqueueCollection,
+                                                onTogglePinCollection = viewModel::togglePinCollection,
+                                                onRefreshRequests = viewModel::refreshAcquisitionJobs,
+                                                onRetryJob = viewModel::retryFailedJob,
+                                                onCancelOrDismissJob = viewModel::cancelOrDismissJob,
+                                                onClearFinishedJobs = viewModel::clearFinishedJobs,
+                                                onLongPressCollection = openCollectionMenu
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -608,7 +642,13 @@ fun PanaApp(viewModel: PanaViewModel) {
                                 bottomPadding = listBottomPadding,
                                 onBack = { viewModel.navigateBack() },
                                 onOpenMenu = { openCollectionMenu(colToShow) },
-                                onOpenArtist = { artist -> viewModel.openArtist(artist) },
+                                onOpenArtist = { artist ->
+                                    navigateToArtists(
+                                        PanaApiClient.splitArtistsList(artist),
+                                        colToShow.title,
+                                        colToShow.coverUrl
+                                    )
+                                },
                                 onPlayCollection = { viewModel.playCollection(colToShow) },
                                 onPlayShuffled = { viewModel.playCollectionShuffled(colToShow) },
                                 onPlayTrack = { track -> viewModel.playCollection(colToShow, track.id) },
@@ -634,13 +674,9 @@ fun PanaApp(viewModel: PanaViewModel) {
                         SettingsScreen(
                             state = state,
                             onBack = { viewModel.openSettings(false) },
-                            onToggleDynamicAccent = viewModel::toggleDynamicAlbumAccent,
-                            onToggleRequireHttps = viewModel::setRequireHttpsEverywhere,
                             onUpdateOfflineConfig = viewModel::updateOfflineConfig,
                             onUpdateServerAudioSettings = viewModel::updateServerAudioSettings,
-                            onOpenEqualizer = launchEqualizer,
                             onTriggerOfflineSyncNow = viewModel::triggerOfflineSyncNow,
-                            onOpenActivitySheet = { viewModel.openActivitySheet(true) },
                             onOpenManualImport = viewModel::openManualPlaylistImport,
                             onRequestSignOut = viewModel::requestSignOut
                         )
@@ -660,6 +696,11 @@ fun PanaApp(viewModel: PanaViewModel) {
                     onSkipNext = viewModel::skipNext,
                     onSkipPrevious = viewModel::skipPrevious,
                     onArtworkLoaded = viewModel::onArtworkBitmapLoaded,
+                    miniArtAlpha = if (nowPlayingOpenFraction > 0.005f) 0f else 1f,
+                    onMiniArtBoundsChanged = { origin, sizePx ->
+                        miniArtOriginInRoot = origin
+                        miniArtSizePx = sizePx
+                    },
                     modifier = Modifier.align(Alignment.BottomCenter)
                 )
             }
@@ -673,19 +714,15 @@ fun PanaApp(viewModel: PanaViewModel) {
                     .zIndex(9f)
             )
 
-            // Full Now Playing Sheet
+            // Full Now Playing Sheet (driven by continuous shared-artwork open/drag fraction)
             var lastPlayedTrack by remember { mutableStateOf<Track?>(null) }
             if (state.playback.currentTrack != null) lastPlayedTrack = state.playback.currentTrack
 
-            AnimatedVisibility(
-                visible = showNowPlaying && state.playback.currentTrack != null,
-                enter = slideInVertically(tween(260, easing = FastOutSlowInEasing)) { it / 2 } + fadeIn(tween(200)),
-                exit = slideOutVertically(tween(210, easing = FastOutSlowInEasing)) { it / 2 } + fadeOut(tween(170)),
-                modifier = Modifier.fillMaxSize().zIndex(5f)
-            ) {
-                val trackToShow = state.playback.currentTrack ?: lastPlayedTrack
-                if (trackToShow != null) {
+            val trackToShow = state.playback.currentTrack ?: lastPlayedTrack
+            if (trackToShow != null) {
+                Box(modifier = Modifier.fillMaxSize().zIndex(5f)) {
                     NowPlayingOverlay(
+                        isOpen = showNowPlaying && state.playback.currentTrack != null,
                         track = trackToShow,
                         queue = state.playback.queue,
                         currentIndex = state.playback.currentIndex,
@@ -696,14 +733,16 @@ fun PanaApp(viewModel: PanaViewModel) {
                         isLoadingLyrics = state.isLoadingLyrics,
                         positionMs = state.playback.positionMs,
                         durationMs = state.playback.durationMs,
+                        miniArtOriginInRoot = miniArtOriginInRoot,
+                        miniArtSizePxHint = miniArtSizePx,
+                        onOpenFractionChanged = { frac -> nowPlayingOpenFraction = frac },
                         onDismiss = { showNowPlaying = false },
                         onOpenAlbum = { albumId ->
                             showNowPlaying = false
                             viewModel.openCollection(albumId)
                         },
-                        onOpenArtist = { artist ->
-                            showNowPlaying = false
-                            viewModel.openArtist(artist)
+                        onOpenArtist = { trk ->
+                            navigateToArtists(trk.allArtists, trk.title, trk.coverUrl)
                         },
                         onToggleFavorite = viewModel::toggleFavoriteTrack,
                         onOpenTrackMenu = { t -> openTrackMenu(t, null, true) },
@@ -890,7 +929,6 @@ private fun OnboardingLandingScreen(
     onboarding: OnboardingUiState,
     onServerUrlChanged: (String) -> Unit,
     onProbeServerNow: () -> Unit,
-    onAllowLanHttp: () -> Unit,
     onContinueToAuth: () -> Unit,
     onBackToServer: () -> Unit,
     onSwitchAuthMethod: (AuthMethod) -> Unit,
@@ -935,7 +973,6 @@ private fun OnboardingLandingScreen(
                 onboarding = onboarding,
                 onServerUrlChanged = onServerUrlChanged,
                 onProbeServerNow = onProbeServerNow,
-                onAllowLanHttp = onAllowLanHttp,
                 onContinue = onContinueToAuth
             )
         } else {
@@ -955,7 +992,6 @@ private fun ServerUrlStepCard(
     onboarding: OnboardingUiState,
     onServerUrlChanged: (String) -> Unit,
     onProbeServerNow: () -> Unit,
-    onAllowLanHttp: () -> Unit,
     onContinue: () -> Unit
 ) {
     val colors = LocalPanaColors.current
@@ -1038,14 +1074,6 @@ private fun ServerUrlStepCard(
                                     neutralWhenFalse = true,
                                     label = if (probe.quickConnectEnabled) stringResource(R.string.onboarding_quick_connect_ok) else stringResource(R.string.onboarding_password_only)
                                 )
-                            }
-                            if (probe.isCleartextBlocked && !probe.isCleartextPublicWarning) {
-                                TextButton(
-                                    onClick = onAllowLanHttp,
-                                    contentPadding = PaddingValues(0.dp)
-                                ) {
-                                    Text(stringResource(R.string.onboarding_allow_lan_http), color = colors.accent, fontSize = 12.sp)
-                                }
                             }
                         }
                     }
@@ -1267,8 +1295,88 @@ private fun AuthStepCard(
 }
 
 // =============================================================================
-// Home Screen
+// Stationary Tab Top Bar & Home Screen
 // =============================================================================
+
+@Composable
+private fun PanaStationaryTabHeader(
+    activeTab: PanaTab,
+    userInitial: String,
+    activeJobsCount: Int,
+    onOpenActivitySheet: () -> Unit,
+    onOpenSettings: () -> Unit
+) {
+    val colors = LocalPanaColors.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 12.dp)
+            .heightIn(min = 38.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Crossfade(
+            targetState = activeTab,
+            animationSpec = tween(durationMillis = 150),
+            modifier = Modifier.weight(1f),
+            label = "stationary_header_title"
+        ) { tab ->
+            val title = when (tab) {
+                PanaTab.HOME -> stringResource(R.string.app_name)
+                PanaTab.SEARCH -> stringResource(R.string.tab_search)
+                PanaTab.LIBRARY -> stringResource(R.string.tab_library)
+            }
+            Text(
+                text = title,
+                color = colors.text,
+                fontSize = 26.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = (-0.4).sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            if (activeJobsCount > 0) {
+                Surface(
+                    onClick = onOpenActivitySheet,
+                    shape = CircleShape,
+                    color = colors.accentSoft,
+                    border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.5f))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        CircularProgressIndicator(color = colors.accent, strokeWidth = 1.6.dp, modifier = Modifier.size(11.dp))
+                        Text(
+                            text = stringResource(R.string.home_active_requests, activeJobsCount),
+                            color = colors.accent,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+            Surface(
+                onClick = onOpenSettings,
+                shape = CircleShape,
+                color = colors.accentSoft,
+                border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.45f)),
+                modifier = Modifier.size(36.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Text(userInitial, color = colors.accent, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -1276,14 +1384,11 @@ private fun HomeScreen(
     state: PanaUiState,
     bottomPadding: Dp,
     onRefresh: () -> Unit,
-    onOpenSettings: () -> Unit,
     onOpenCollection: (MusicCollection) -> Unit,
     onOpenRemoteAlbum: (MusicCollection) -> Unit,
-    onOpenActivitySheet: () -> Unit,
     onLongPressCollection: (MusicCollection) -> Unit
 ) {
     val colors = LocalPanaColors.current
-    val userInitial = state.session?.username?.firstOrNull()?.uppercaseChar()?.toString() ?: "U"
     val recentAlbums = state.collections.filter { it.kind == CollectionKind.ALBUM }
     val recentPlaylists = state.collections.filter { it.kind == CollectionKind.PLAYLIST }
     val downloaded = state.collections.filter { it.isExplicitlyDownloaded || it.isAutoCachedOffline }
@@ -1296,54 +1401,9 @@ private fun HomeScreen(
     ) {
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(bottom = bottomPadding),
+            contentPadding = PaddingValues(top = 6.dp, bottom = bottomPadding),
             verticalArrangement = Arrangement.spacedBy(24.dp)
         ) {
-            item {
-                PanaTopHeader(
-                    title = stringResource(R.string.app_name),
-                    trailing = {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            if (state.activeJobs.isNotEmpty()) {
-                                Surface(
-                                    onClick = onOpenActivitySheet,
-                                    shape = CircleShape,
-                                    color = colors.accentSoft,
-                                    border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.5f))
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        CircularProgressIndicator(color = colors.accent, strokeWidth = 1.6.dp, modifier = Modifier.size(11.dp))
-                                        Text(
-                                            text = stringResource(R.string.home_active_requests, state.activeJobs.size),
-                                            color = colors.accent,
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.SemiBold
-                                        )
-                                    }
-                                }
-                            }
-                            Surface(
-                                onClick = onOpenSettings,
-                                shape = CircleShape,
-                                color = colors.accentSoft,
-                                border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.45f)),
-                                modifier = Modifier.size(34.dp)
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Text(userInitial, color = colors.accent, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                                }
-                            }
-                        }
-                    }
-                )
-            }
 
             if (state.isLoadingLibrary && state.collections.isEmpty()) {
                 item {
@@ -1509,7 +1569,7 @@ private fun SearchScreen(
         if (q.isEmpty()) emptyList()
         else (state.localSearchHits.flatMap { it.allArtists } +
             state.remoteSearchHits.flatMap { it.allArtists } +
-            combinedAlbums.mapNotNull { it.artist })
+            combinedAlbums.flatMap { PanaApiClient.splitArtistsList(it.artist.orEmpty()) })
             .map { it.trim() }
             .filter { it.isNotBlank() }
             .distinctBy { it.lowercase() }
@@ -1536,10 +1596,9 @@ private fun SearchScreen(
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(bottom = bottomPadding)
+        contentPadding = PaddingValues(top = 4.dp, bottom = bottomPadding)
     ) {
         item {
-            PanaTopHeader(stringResource(R.string.tab_search))
             Column(modifier = Modifier.padding(horizontal = 20.dp)) {
                 OutlinedTextField(
                     value = state.searchQuery,
@@ -1860,7 +1919,6 @@ private fun LibraryScreen(
     onRefresh: () -> Unit,
     onCycleSort: () -> Unit,
     onOpenCollection: (String) -> Unit,
-    onOpenSettings: () -> Unit,
     onEnqueueCollection: (MusicCollection) -> Unit,
     onTogglePinCollection: (String) -> Unit,
     onRefreshRequests: () -> Unit,
@@ -1871,7 +1929,6 @@ private fun LibraryScreen(
 ) {
     val colors = LocalPanaColors.current
     var filter by remember { mutableStateOf("all") }
-    val userInitial = state.session?.username?.firstOrNull()?.uppercaseChar()?.toString() ?: "U"
     val panaConnect = state.session?.panaConnectAvailable == true
 
     val sortComparator = remember(state.librarySortMode) {
@@ -1924,27 +1981,8 @@ private fun LibraryScreen(
     ) {
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(bottom = bottomPadding)
+            contentPadding = PaddingValues(top = 4.dp, bottom = bottomPadding)
         ) {
-            item {
-                PanaTopHeader(
-                    title = stringResource(R.string.tab_library),
-                    trailing = {
-                        Surface(
-                            onClick = onOpenSettings,
-                            shape = CircleShape,
-                            color = colors.accentSoft,
-                            border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.45f)),
-                            modifier = Modifier.size(36.dp)
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Text(userInitial, color = colors.accent, fontSize = 14.sp, fontWeight = FontWeight.Bold)
-                            }
-                        }
-                    }
-                )
-            }
-
             item {
                 LazyRow(
                     contentPadding = PaddingValues(horizontal = 20.dp),
@@ -2451,7 +2489,8 @@ private fun PartialAlbumScreen(
                 }
             }
             val isPlayingThis = track.id == currentTrackId
-            val queued = track.acquisitionState != AcquisitionState.NOT_REQUESTED
+            val queued = track.acquisitionState != AcquisitionState.NOT_REQUESTED &&
+                track.acquisitionState != AcquisitionState.FAILED
 
             PanaInteractiveRow(
                 onClick = {
@@ -2707,7 +2746,7 @@ internal fun acquisitionStateLabel(
             else stringResource(R.string.detail_track_downloading_active)
         }
         AcquisitionState.TRANSCODING -> stringResource(R.string.detail_track_transcoding)
-        AcquisitionState.IMPORTING -> stringResource(R.string.detail_track_importing)
+        AcquisitionState.IMPORTING, AcquisitionState.COMPLETED -> stringResource(R.string.detail_track_importing)
         else -> defaultLabel
     }
 }

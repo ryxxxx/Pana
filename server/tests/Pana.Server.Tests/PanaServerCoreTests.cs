@@ -399,6 +399,8 @@ public sealed class PanaServerCoreTests
         public Task<IReadOnlyList<JellyfinOwnedAlbumSummary>> ListOwnedAlbumsAsync(int limit, CancellationToken ct = default) => Task.FromResult<IReadOnlyList<JellyfinOwnedAlbumSummary>>([]);
         public Task<string?> CreatePlaylistAsync(string name, string? userId, IReadOnlyList<string> itemIds, CancellationToken ct = default) => Task.FromResult<string?>("jf-pl-1");
         public Task<bool> AddItemsToPlaylistAsync(string playlistId, string? userId, IReadOnlyList<string> itemIds, CancellationToken ct = default) => Task.FromResult(true);
+        public Task<(PlaylistCoverUpdateResult Status, string? PrimaryImageTag)> UpdatePlaylistCoverAsync(string playlistId, string? requestingUserId, bool isAdmin, byte[] jpegBytes, CancellationToken ct = default)
+            => Task.FromResult<(PlaylistCoverUpdateResult, string?)>((PlaylistCoverUpdateResult.Updated, "tag-1"));
         public Task TriggerLibraryRefreshAsync(string? folderPath = null, CancellationToken ct = default) { RefreshCalls++; return Task.CompletedTask; }
     }
 

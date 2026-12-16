@@ -54,7 +54,9 @@ internal data class AcquireTrackPayload(
     val musicBrainzRecordingId: String? = null,
     val musicBrainzReleaseGroupId: String? = null,
     val isrc: String? = null,
-    val releaseYear: Int? = null
+    val releaseYear: Int? = null,
+    val trackNumber: Int? = null,
+    val discNumber: Int? = null
 )
 
 @Serializable
@@ -123,6 +125,11 @@ internal data class UpdatePlaylistPayload(
 )
 
 @Serializable
+internal data class UploadPlaylistCoverPayload(
+    val jpegBase64: String
+)
+
+@Serializable
 internal data class ImportPlaylistPayload(
     val url: String? = null,
     val queueMissingViaSoulseek: Boolean,
@@ -147,7 +154,6 @@ data class ServerProbeResult(
     val quickConnectEnabled: Boolean = false,
     val panaConnectDetected: Boolean = false,
     val panaConnectConfigured: Boolean? = null,
-    val isCleartextPublicWarning: Boolean = false,
     val isCleartextBlocked: Boolean = false,
     val errorMessage: String? = null
 ) {
@@ -167,20 +173,14 @@ data class QuickConnectChallenge(
 /**
  * Unified single-auth client speaking to Jellyfin 12.4 AND its thin `Pana Connect`
  * bridge plugin (`/PanaConnect/...`) using header-only authentication (never embedding
- * `api_key` into URLs, Room rows, or MediaSession metadata) and enforcing strict transport security.
+ * `api_key` into URLs, Room rows, or MediaSession metadata) and enforcing strict HTTPS-only transport.
  */
 class PanaApiClient(
-    private val requireHttpsEverywhereProvider: () -> Boolean = { false },
     private val httpClient: OkHttpClient = buildHardenedHttpClient(
         connectTimeoutSec = 8,
-        readTimeoutSec = 20,
-        requireHttpsProvider = requireHttpsEverywhereProvider
+        readTimeoutSec = 20
     )
 ) {
-    constructor(httpClient: OkHttpClient) : this(
-        requireHttpsEverywhereProvider = { false },
-        httpClient = httpClient
-    )
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val emptyPostBody = ByteArray(0).toRequestBody(null)
@@ -189,32 +189,23 @@ class PanaApiClient(
         """MediaBrowser Client="Pana", Device="Android", DeviceId="$deviceId", Version="1.0.0""""
 
     suspend fun probeServer(
-        rawUrl: String,
-        requireHttpsOverride: Boolean? = null
+        rawUrl: String
     ): ServerProbeResult = withContext(Dispatchers.IO) {
         val base = normalizeServerUrl(rawUrl)
         if (base == null) {
             return@withContext ServerProbeResult(
                 normalizedUrl = rawUrl.trim(),
                 isValidJellyfin = false,
-                errorMessage = "Enter a valid https:// (or local LAN http://) server URL"
+                errorMessage = "Enter a valid https:// server URL"
             )
         }
 
-        val requireHttps = requireHttpsOverride ?: requireHttpsEverywhereProvider()
-        val cleartextPublic = isCleartextOverPublicHost(base)
-        if (!isTransportAllowed(base, requireHttps)) {
-            val reason = if (cleartextPublic) {
-                "Public servers must use https:// (unencrypted HTTP is blocked)"
-            } else {
-                "HTTPS is required (Require HTTPS Everywhere is enabled)"
-            }
+        if (!isTransportAllowed(base)) {
             return@withContext ServerProbeResult(
                 normalizedUrl = base,
                 isValidJellyfin = false,
-                isCleartextPublicWarning = cleartextPublic,
                 isCleartextBlocked = true,
-                errorMessage = reason
+                errorMessage = "HTTPS is required (unencrypted http:// is not supported)"
             )
         }
 
@@ -230,7 +221,6 @@ class PanaApiClient(
                     return@withContext ServerProbeResult(
                         normalizedUrl = base,
                         isValidJellyfin = false,
-                        isCleartextPublicWarning = cleartextPublic,
                         errorMessage = "Server responded with HTTP ${resp.code} (not a Jellyfin server)"
                     )
                 }
@@ -242,7 +232,6 @@ class PanaApiClient(
                     return@withContext ServerProbeResult(
                         normalizedUrl = base,
                         isValidJellyfin = false,
-                        isCleartextPublicWarning = cleartextPublic,
                         errorMessage = "Endpoint did not return valid Jellyfin server metadata"
                     )
                 }
@@ -288,14 +277,12 @@ class PanaApiClient(
                 quickConnectEnabled = qcEnabled,
                 panaConnectDetected = panaDetected,
                 panaConnectConfigured = panaConfigured,
-                isCleartextPublicWarning = cleartextPublic,
                 errorMessage = panaError
             )
         } catch (ex: Exception) {
             ServerProbeResult(
                 normalizedUrl = base,
                 isValidJellyfin = false,
-                isCleartextPublicWarning = cleartextPublic,
                 errorMessage = ex.message ?: "Unable to reach server"
             )
         }
@@ -433,8 +420,8 @@ class PanaApiClient(
 
     suspend fun fetchLibraryCollections(session: JellyfinSession): Result<List<MusicCollection>> = withContext(Dispatchers.IO) {
         runCatching {
-            val playlistsBase = "${session.serverUrl}/Users/${enc(session.userId)}/Items?IncludeItemTypes=Playlist&Recursive=true&Fields=ChildCount&SortBy=DateCreated&SortOrder=Descending"
-            val albumsBase = "${session.serverUrl}/Users/${enc(session.userId)}/Items?IncludeItemTypes=MusicAlbum&Recursive=true&Fields=ProviderIds,ChildCount&SortBy=DateCreated&SortOrder=Descending"
+            val playlistsBase = "${session.serverUrl}/Users/${enc(session.userId)}/Items?IncludeItemTypes=Playlist&Recursive=true&Fields=ChildCount&EnableImages=true&EnableImageTypes=Primary&SortBy=DateCreated&SortOrder=Descending"
+            val albumsBase = "${session.serverUrl}/Users/${enc(session.userId)}/Items?IncludeItemTypes=MusicAlbum&Recursive=true&Fields=ProviderIds,ChildCount&EnableImages=true&EnableImageTypes=Primary&SortBy=DateCreated&SortOrder=Descending"
 
             val playlists = fetchAllPagedCollections(session, playlistsBase, CollectionKind.PLAYLIST)
             val albums = fetchAllPagedCollections(session, albumsBase, CollectionKind.ALBUM)
@@ -447,7 +434,7 @@ class PanaApiClient(
         itemId: String
     ): Result<MusicCollection> = withContext(Dispatchers.IO) {
         runCatching {
-            val url = "${session.serverUrl}/Users/${enc(session.userId)}/Items/${enc(itemId)}?Fields=ProviderIds,ChildCount"
+            val url = "${session.serverUrl}/Users/${enc(session.userId)}/Items/${enc(itemId)}?Fields=ProviderIds,ChildCount&EnableImages=true&EnableImageTypes=Primary"
             val req = authedRequest(session, url).get().build()
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) error("Jellyfin item fetch failed (${resp.code})")
@@ -668,7 +655,7 @@ class PanaApiClient(
 
                 val seenOwnedIds = mutableSetOf<String>()
                 val seenNormalizedTitles = mutableSetOf<String>()
-                val tracks = collapsedDiscs.filter { t ->
+                val dedupedTracks = collapsedDiscs.filter { t ->
                     if (t.isAvailableOnJellyfin) {
                         val idOk = seenOwnedIds.add(t.id)
                         if (idOk) seenNormalizedTitles.add(normTitle(t.title))
@@ -678,14 +665,59 @@ class PanaApiClient(
                     }
                 }
 
+                // Direct Jellyfin reconciliation so newly scanned single-song acquisitions (even under featured-artist AlbumIds) show up immediately
+                val reconciledTracks = if (dedupedTracks.any { !it.isAvailableOnJellyfin } && album.title.isNotBlank()) {
+                    val targetNormAlbum = normTitle(album.title)
+                    val directOwnedByTitle = runCatching {
+                        val searchUrl = "${session.serverUrl}/Users/${enc(session.userId)}/Items?IncludeItemTypes=Audio&Recursive=true&SearchTerm=${enc(album.title)}&Fields=ProviderIds&Limit=100"
+                        val searchReq = authedRequest(session, searchUrl).get().build()
+                        httpClient.newCall(searchReq).execute().use { sResp ->
+                            if (!sResp.isSuccessful) emptyMap()
+                            else {
+                                val sRoot = json.parseToJsonElement(sResp.body?.string().orEmpty()).jsonObject
+                                sRoot["Items"]?.jsonArray.orEmpty()
+                                    .mapIndexed { idx, el ->
+                                        parseJellyfinAudioTrack(session, el.jsonObject, idx, isPlaylist = false, fallbackCollection = album)
+                                    }
+                                    .filter { jfTrack ->
+                                        normTitle(jfTrack.albumTitle) == targetNormAlbum && jfTrack.id !in seenOwnedIds
+                                    }
+                                    .associateBy { normTitle(it.title) }
+                            }
+                        }
+                    }.getOrDefault(emptyMap())
+
+                    if (directOwnedByTitle.isEmpty()) {
+                        dedupedTracks
+                    } else {
+                        dedupedTracks.map { slot ->
+                            if (slot.isAvailableOnJellyfin) slot
+                            else {
+                                val matched = directOwnedByTitle[normTitle(slot.title)]
+                                if (matched != null) {
+                                    matched.copy(
+                                        discNumber = slot.discNumber,
+                                        trackNumber = slot.trackNumber,
+                                        albumId = matched.albumId ?: album.id,
+                                        coverUrl = slot.coverUrl ?: matched.coverUrl,
+                                        acquisitionState = AcquisitionState.COMPLETED
+                                    )
+                                } else slot
+                            }
+                        }
+                    }
+                } else {
+                    dedupedTracks
+                }
+
                 album.copy(
                     releaseYear = resolvedYear,
                     musicBrainzReleaseGroupId = resolvedRgId,
                     musicBrainzReleaseId = resolvedRelId,
-                    totalTrackCount = tracks.size,
-                    ownedTrackCount = tracks.count { it.isAvailableOnJellyfin },
+                    totalTrackCount = reconciledTracks.size,
+                    ownedTrackCount = reconciledTracks.count { it.isAvailableOnJellyfin },
                     coverUrl = scrubUrlApiKey(album.coverUrl) ?: upgradeExternalHttpsUrl(root.strOrNull("coverUrl")),
-                    tracks = tracks
+                    tracks = reconciledTracks
                 )
             }
         }
@@ -784,7 +816,7 @@ class PanaApiClient(
         mbReleaseGroupId: String? = null,
         mbRecordingId: String? = null,
         releaseYear: Int? = null
-    ): Result<Unit> = withContext(Dispatchers.IO) {
+    ): Result<String?> = withContext(Dispatchers.IO) {
         runCatching {
             val payload = json.encodeToString(
                 AcquireManualCandidatePayload(
@@ -814,6 +846,8 @@ class PanaApiClient(
                 .build()
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) error("Manual acquisition failed (${resp.code})")
+                val body = resp.body?.string().orEmpty()
+                runCatching { json.parseToJsonElement(body).jsonObject.strOrNull("jobId") }.getOrNull()
             }
         }
     }
@@ -874,43 +908,49 @@ class PanaApiClient(
         }
     }
 
-    suspend fun requestTrackAcquisition(session: JellyfinSession, track: Track): Result<Unit> = withContext(Dispatchers.IO) {
+    suspend fun requestTrackAcquisition(session: JellyfinSession, track: Track): Result<String?> = withContext(Dispatchers.IO) {
         runCatching {
             val payload = encodeTrackAcquisitionPayload(track)
             val req = authedRequest(session, "${session.serverUrl}/PanaConnect/acquire/track")
                 .post(payload.toRequestBody(jsonMediaType))
                 .build()
             httpClient.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    val detail = resp.body?.string().orEmpty().take(160)
+                    val detail = body.take(160)
                     error("Acquire track failed (${resp.code})${if (detail.isNotBlank()) ": $detail" else ""}")
                 }
+                runCatching { json.parseToJsonElement(body).jsonObject.strOrNull("jobId") }.getOrNull()
             }
         }
     }
 
-    suspend fun requestAlbumAcquisition(session: JellyfinSession, album: MusicCollection): Result<Unit> = withContext(Dispatchers.IO) {
+    suspend fun requestAlbumAcquisition(session: JellyfinSession, album: MusicCollection): Result<String?> = withContext(Dispatchers.IO) {
         runCatching {
             val payload = encodeAlbumAcquisitionPayload(album)
             val req = authedRequest(session, "${session.serverUrl}/PanaConnect/acquire/album")
                 .post(payload.toRequestBody(jsonMediaType))
                 .build()
             httpClient.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    val detail = resp.body?.string().orEmpty().take(160)
+                    val detail = body.take(160)
                     error("Acquire album failed (${resp.code})${if (detail.isNotBlank()) ": $detail" else ""}")
                 }
+                runCatching { json.parseToJsonElement(body).jsonObject.strOrNull("jobId") }.getOrNull()
             }
         }
     }
 
-    suspend fun retryAcquisitionJob(session: JellyfinSession, jobId: String): Result<Unit> = withContext(Dispatchers.IO) {
+    suspend fun retryAcquisitionJob(session: JellyfinSession, jobId: String): Result<String?> = withContext(Dispatchers.IO) {
         runCatching {
             val req = authedRequest(session, "${session.serverUrl}/PanaConnect/acquire/jobs/${enc(jobId)}/retry")
                 .post("".toRequestBody(jsonMediaType))
                 .build()
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) error("Retry failed (${resp.code})")
+                val body = resp.body?.string().orEmpty()
+                runCatching { json.parseToJsonElement(body).jsonObject.strOrNull("jobId") }.getOrNull() ?: jobId
             }
         }
     }
@@ -925,7 +965,9 @@ class PanaApiClient(
                 musicBrainzRecordingId = track.musicBrainzRecordingId,
                 musicBrainzReleaseGroupId = track.musicBrainzReleaseGroupId,
                 isrc = track.isrc,
-                releaseYear = track.releaseYear
+                releaseYear = track.releaseYear,
+                trackNumber = track.trackNumber.takeIf { it > 0 },
+                discNumber = track.discNumber.takeIf { it > 0 }
             )
         )
 
@@ -942,7 +984,9 @@ class PanaApiClient(
                     musicBrainzRecordingId = t.musicBrainzRecordingId,
                     musicBrainzReleaseGroupId = album.musicBrainzReleaseGroupId,
                     isrc = t.isrc,
-                    releaseYear = album.releaseYear
+                    releaseYear = album.releaseYear,
+                    trackNumber = t.trackNumber.takeIf { it > 0 },
+                    discNumber = t.discNumber.takeIf { it > 0 }
                 )
             }
         return json.encodeToString(
@@ -1214,19 +1258,90 @@ class PanaApiClient(
         }
     }
 
+    /**
+     * Replaces a playlist's Primary image at index 0 (clearing any auto-generated 2x2 collage first)
+     * and returns the fresh cache-busted cover URL.
+     * For non-admin accounts when Pana Connect is active, delegates through `/PanaConnect/playlists/{id}/cover`
+     * so regular users can update covers on their own playlists without requiring full Jellyfin elevation.
+     */
     suspend fun uploadPlaylistImage(
         session: JellyfinSession,
         playlistId: String,
         jpegBytes: ByteArray
-    ): Result<Unit> = withContext(Dispatchers.IO) {
+    ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
-            val base64Bytes = Base64.getEncoder().encode(jpegBytes)
-            val req = authedRequest(session, "${session.serverUrl}/Items/${enc(playlistId)}/Images/Primary")
-                .post(base64Bytes.toRequestBody("image/jpeg".toMediaType()))
-                .build()
-            httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) error("Upload cover failed (${resp.code})")
+            val base64String = Base64.getEncoder().encodeToString(jpegBytes)
+            var resolvedTag: String? = null
+
+            val usePanaConnectFirst = !session.isAdmin && session.panaConnectAvailable
+            if (usePanaConnectFirst) {
+                resolvedTag = uploadPlaylistImageViaPanaConnect(session, playlistId, base64String)
+            } else {
+                val primaryImageEndpoint = "${session.serverUrl}/Items/${enc(playlistId)}/Images/Primary"
+                runCatching {
+                    val delReq = authedRequest(session, primaryImageEndpoint).delete().build()
+                    httpClient.newCall(delReq).execute().close()
+                }
+
+                val postReq = authedRequest(session, primaryImageEndpoint)
+                    .post(base64String.toByteArray(Charsets.US_ASCII).toRequestBody("image/jpeg".toMediaType()))
+                    .build()
+
+                val directCode = httpClient.newCall(postReq).execute().use { it.code }
+                if (directCode !in 200..299) {
+                    if (directCode == 403 && session.panaConnectAvailable) {
+                        resolvedTag = uploadPlaylistImageViaPanaConnect(session, playlistId, base64String)
+                    } else if (directCode == 403) {
+                        error("Jellyfin requires Pana Connect or an administrator account to change playlist covers (HTTP 403)")
+                    } else {
+                        error("Upload cover failed (HTTP $directCode)")
+                    }
+                }
             }
+
+            val freshTag = resolvedTag ?: runCatching {
+                val itemUrl = "${session.serverUrl}/Users/${enc(session.userId)}/Items/${enc(playlistId)}?EnableImages=true&EnableImageTypes=Primary"
+                val getReq = authedRequest(session, itemUrl).get().build()
+                httpClient.newCall(getReq).execute().use { resp ->
+                    if (!resp.isSuccessful) null
+                    else {
+                        val obj = json.parseToJsonElement(resp.body?.string().orEmpty()).jsonObject
+                        (obj["ImageTags"] as? JsonObject)?.strOrNull("Primary")
+                    }
+                }
+            }.getOrNull()
+
+            buildImageUrl(
+                session = session,
+                itemId = playlistId,
+                primaryTag = freshTag,
+                cacheBustMillis = System.currentTimeMillis()
+            )
+        }
+    }
+
+    private fun uploadPlaylistImageViaPanaConnect(
+        session: JellyfinSession,
+        playlistId: String,
+        base64String: String
+    ): String? {
+        val payload = json.encodeToString(UploadPlaylistCoverPayload(jpegBase64 = base64String))
+        val req = authedRequest(session, "${session.serverUrl}/PanaConnect/playlists/${enc(playlistId)}/cover")
+            .post(payload.toRequestBody(jsonMediaType))
+            .build()
+        return httpClient.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                if (resp.code == 403) {
+                    error("You can only change covers on playlists you own")
+                }
+                if (resp.code == 404) {
+                    error("Update Pana.Server to enable non-admin playlist cover uploads")
+                }
+                val detail = runCatching { json.parseToJsonElement(body).jsonObject.strOrNull("error") }.getOrNull()
+                error(detail ?: "Upload cover failed (HTTP ${resp.code})")
+            }
+            runCatching { json.parseToJsonElement(body).jsonObject.strOrNull("primaryImageTag") }.getOrNull()
         }
     }
 
@@ -1330,19 +1445,22 @@ class PanaApiClient(
 
     /**
      * Header-authenticated audio stream URL — NEVER embeds `api_key` in the query string!
+     * - When [transcodeBitrateKbps] <= 0 ("Original"), direct-plays untouched source audio via `/stream?static=true`.
+     * - When [transcodeBitrateKbps] > 0 (128..320), caps/transcodes to Opus with an isolated `PlaySessionId`
+     *   so track-skip stop reports never kill the newly opened stream.
      */
     fun buildAudioStreamUrl(
         session: JellyfinSession,
         itemId: String,
-        directPlayServerOpus: Boolean = true,
-        transcodeBitrateKbps: Int = 160
+        transcodeBitrateKbps: Int = 0
     ): String {
-        val base = "${session.serverUrl}/Audio/${enc(itemId)}/universal?UserId=${enc(session.userId)}"
-        return if (directPlayServerOpus) {
-            "$base&Container=opus,ogg,flac,mp3,aac,m4a&TranscodingContainer=ogg&TranscodingProtocol=http&AudioCodec=opus&MaxStreamingBitrate=${transcodeBitrateKbps * 1000}"
-        } else {
-            "$base&TranscodingContainer=ogg&TranscodingProtocol=http&AudioCodec=opus&AudioBitRate=${transcodeBitrateKbps * 1000}"
+        if (transcodeBitrateKbps <= 0) {
+            return "${session.serverUrl}/Audio/${enc(itemId)}/stream?static=true"
         }
+        val bps = transcodeBitrateKbps * 1000
+        val playSessionId = "pana_${itemId.filter { it.isLetterOrDigit() }.take(16)}_${System.nanoTime()}"
+        val base = "${session.serverUrl}/Audio/${enc(itemId)}/universal?UserId=${enc(session.userId)}"
+        return "$base&DeviceId=pana-android&PlaySessionId=${enc(playSessionId)}&Container=opus,ogg,flac,mp3,aac,m4a&TranscodingContainer=ogg&TranscodingProtocol=http&AudioCodec=opus&AudioBitRate=$bps&MaxStreamingBitrate=$bps"
     }
 
     /**
@@ -1592,15 +1710,13 @@ class PanaApiClient(
 
         /**
          * Builds an OkHttpClient hardened with:
-         * - TLS 1.3 and TLS 1.2 only (no TLS 1.0/1.1 downgrades)
+         * - TLS 1.3 and TLS 1.2 only (no cleartext spec, no TLS 1.0/1.1 downgrades)
          * - Cross-protocol HTTPS -> HTTP redirects disabled
-         * - Application & Network-hop transport interceptors blocking public cleartext HTTP
-         *   (and blocking LAN cleartext HTTP when `requireHttpsProvider()` is true), including on 30x redirects.
+         * - Application & Network-hop transport interceptors strictly enforcing `https://` on every request and redirect.
          */
         fun buildHardenedHttpClient(
             connectTimeoutSec: Long = 8,
             readTimeoutSec: Long = 20,
-            requireHttpsProvider: () -> Boolean = { false },
             extraInterceptor: Interceptor? = null
         ): OkHttpClient {
             val strictModernTls = ConnectionSpec.Builder(ConnectionSpec.MODERN_TLS)
@@ -1608,13 +1724,13 @@ class PanaApiClient(
                 .build()
             val transportGate = Interceptor { chain ->
                 val req = chain.request()
-                enforceTransportAllowed(req.url.toString(), requireHttpsProvider())
+                enforceTransportAllowed(req.url.toString())
                 chain.proceed(req)
             }
             return OkHttpClient.Builder()
                 .connectTimeout(connectTimeoutSec, TimeUnit.SECONDS)
                 .readTimeout(readTimeoutSec, TimeUnit.SECONDS)
-                .connectionSpecs(listOf(strictModernTls, ConnectionSpec.CLEARTEXT))
+                .connectionSpecs(listOf(strictModernTls))
                 .followSslRedirects(false)
                 .addInterceptor(transportGate)
                 .apply {
@@ -1627,121 +1743,38 @@ class PanaApiClient(
         }
 
         /**
-         * Throws [IOException] before any socket write if [url] violates Pana's transport policy.
+         * Throws [IOException] before any socket write if [url] is not `https://`.
          */
         @Throws(IOException::class)
-        fun enforceTransportAllowed(url: String, requireHttpsEverywhere: Boolean) {
-            if (!isTransportAllowed(url, requireHttpsEverywhere)) {
-                val msg = if (isCleartextOverPublicHost(url)) {
-                    "Blocked unencrypted HTTP request to public host (https:// required)"
-                } else {
-                    "Blocked unencrypted HTTP request (Require HTTPS Everywhere is enabled)"
-                }
-                throw IOException(msg)
+        fun enforceTransportAllowed(url: String) {
+            if (!isTransportAllowed(url)) {
+                throw IOException("Blocked non-HTTPS request (https:// required)")
             }
         }
 
         /**
-         * Evaluates whether a network [url] is permitted under Pana's transport security policy:
-         * - `https://` with a valid host is always permitted.
-         * - `http://` is NEVER permitted to public internet hosts.
-         * - `http://` to private LAN / Tailscale / loopback hosts is permitted only when [requireHttpsEverywhere] is false.
+         * Evaluates whether a network [url] is permitted under Pana's strict HTTPS-only transport policy.
          */
-        fun isTransportAllowed(url: String?, requireHttpsEverywhere: Boolean): Boolean {
+        fun isTransportAllowed(url: String?): Boolean {
             if (url.isNullOrBlank()) return false
             return runCatching {
                 val uri = URI(url.trim())
                 val scheme = uri.scheme?.lowercase() ?: return false
                 val host = uri.host?.takeIf { it.isNotBlank() } ?: return false
-                when (scheme) {
-                    "https" -> true
-                    "http" -> !requireHttpsEverywhere && isPrivateOrLoopbackHost(host)
-                    else -> false
-                }
+                scheme == "https" && host.isNotBlank()
             }.getOrDefault(false)
         }
 
         /**
-         * Automatically upgrades external public-host `http://` artwork URLs (e.g. Cover Art Archive)
-         * to `https://` while leaving private LAN URLs untouched.
+         * Automatically upgrades any external `http://` artwork/metadata URLs (e.g. Cover Art Archive) to `https://`.
          */
         fun upgradeExternalHttpsUrl(url: String?): String? {
             if (url.isNullOrBlank()) return url
             val trimmed = url.trim()
-            if (trimmed.startsWith("http://", ignoreCase = true) && isCleartextOverPublicHost(trimmed)) {
+            if (trimmed.startsWith("http://", ignoreCase = true)) {
                 return "https://" + trimmed.substring(7)
             }
             return trimmed
-        }
-
-        /**
-         * Returns true if [rawHost] is loopback, RFC1918 private LAN, RFC6598 Tailscale/CGNAT (`100.64.0.0/10`),
-         * IPv6 loopback/ULA (`fc00::/7`)/link-local (`fe80::/10`), or a local/Tailscale DNS suffix.
-         */
-        fun isPrivateOrLoopbackHost(rawHost: String): Boolean {
-            val stripped = rawHost.trim().lowercase()
-                .removePrefix("[")
-                .removeSuffix("]")
-                .substringBefore('%')
-            if (stripped.isBlank()) return false
-
-            if (stripped == "localhost" || stripped == "::1" || stripped == "0:0:0:0:0:0:0:1") {
-                return true
-            }
-
-            // IPv6 address checks
-            if (stripped.contains(':')) {
-                // fc00::/7 Unique Local Addresses (fc00.. - fdff.., includes Tailscale fd7a:115c:a1e0::/48)
-                if (stripped.startsWith("fc") || stripped.startsWith("fd")) return true
-                // fe80::/10 Link-Local Unicast (fe80.. - febf..)
-                if (stripped.length >= 3 && stripped.startsWith("fe") && stripped[2] in charArrayOf('8', '9', 'a', 'b')) {
-                    return true
-                }
-                return false
-            }
-
-            // Strict IPv4 check (reject leading-zero octal ambiguity and enforce all 4 octets in 0..255)
-            val ipv4Candidate = Regex("""^(\d+)\.(\d+)\.(\d+)\.(\d+)$""").matchEntire(stripped)
-            if (ipv4Candidate != null) {
-                val octetStrings = (1..4).map { ipv4Candidate.groupValues[it] }
-                if (octetStrings.any { it.length > 1 && it.startsWith('0') }) return false
-                val octets = octetStrings.map { it.toIntOrNull() ?: return false }
-                if (octets.any { it !in 0..255 }) return false
-                val (a, b) = octets[0] to octets[1]
-                if (a == 10 || a == 127) return true
-                if (a == 192 && b == 168) return true
-                if (a == 172 && b in 16..31) return true
-                if (a == 169 && b == 254) return true
-                if (a == 100 && b in 64..127) return true
-                return false
-            }
-
-            // Reject hex/integer IP literals (e.g. 0xd83ad38e) and malformed trailing-dot host tricks
-            val normalizedDns = stripped.trimEnd('.')
-            if (normalizedDns.isBlank()) return false
-            if (Regex("^0x[0-9a-f]+$").matches(normalizedDns)) return false
-            if (!normalizedDns.contains('.')) {
-                return Regex("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$").matches(normalizedDns) &&
-                    normalizedDns.any { it in 'a'..'z' }
-            }
-
-            return normalizedDns.endsWith(".local") ||
-                normalizedDns.endsWith(".lan") ||
-                normalizedDns.endsWith(".home.arpa") ||
-                normalizedDns.endsWith(".internal") ||
-                normalizedDns.endsWith(".ts.net")
-        }
-
-        /**
-         * Flags cleartext `http://` connections targeting non-LAN / non-Tailscale public hosts.
-         */
-        fun isCleartextOverPublicHost(normalizedUrl: String): Boolean {
-            return runCatching {
-                val uri = URI(normalizedUrl.trim())
-                if (!uri.scheme.equals("http", ignoreCase = true)) return false
-                val host = uri.host ?: return true
-                !isPrivateOrLoopbackHost(host)
-            }.getOrDefault(false)
         }
     }
 }

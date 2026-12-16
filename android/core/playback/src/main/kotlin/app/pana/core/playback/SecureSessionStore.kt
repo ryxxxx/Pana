@@ -5,6 +5,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import app.pana.core.model.JellyfinSession
+import app.pana.core.network.PanaApiClient
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.security.KeyStore
@@ -15,7 +16,7 @@ import javax.crypto.spec.GCMParameterSpec
 
 /**
  * Hardware-backed AndroidKeyStore AES-256-GCM credential vault for [JellyfinSession].
- * Transparently migrates and wipes any legacy plaintext `jellyfin_session` entry.
+ * Enforces strict HTTPS-only session persistence and transparently migrates legacy plaintext prefs.
  */
 object SecureSessionStore {
     private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
@@ -24,24 +25,10 @@ object SecureSessionStore {
     private const val LEGACY_PREFS = "pana_prefs"
     private const val KEY_ENCRYPTED_SESSION = "enc_jellyfin_session"
     private const val KEY_LEGACY_SESSION = "jellyfin_session"
-    private const val KEY_REQUIRE_HTTPS_EVERYWHERE = "require_https_everywhere"
     private const val GCM_IV_LENGTH = 12
     private const val GCM_TAG_BITS = 128
 
     private val json = Json { ignoreUnknownKeys = true }
-
-    fun isHttpsRequiredEverywhere(context: Context): Boolean {
-        val prefs = context.applicationContext.getSharedPreferences(SECURE_PREFS, Context.MODE_PRIVATE)
-        return prefs.getBoolean(KEY_REQUIRE_HTTPS_EVERYWHERE, false)
-    }
-
-    fun setHttpsRequiredEverywhere(context: Context, required: Boolean) {
-        context.applicationContext
-            .getSharedPreferences(SECURE_PREFS, Context.MODE_PRIVATE)
-            .edit()
-            .putBoolean(KEY_REQUIRE_HTTPS_EVERYWHERE, required)
-            .apply()
-    }
 
     fun readSession(context: Context): JellyfinSession? {
         val appCtx = context.applicationContext
@@ -50,7 +37,12 @@ object SecureSessionStore {
         if (!encoded.isNullOrBlank()) {
             val decrypted = decryptString(encoded)
             if (!decrypted.isNullOrBlank()) {
-                return runCatching { json.decodeFromString<JellyfinSession>(decrypted) }.getOrNull()
+                val decoded = runCatching { json.decodeFromString<JellyfinSession>(decrypted) }.getOrNull()
+                if (decoded != null && !PanaApiClient.isTransportAllowed(decoded.serverUrl)) {
+                    writeSession(appCtx, null)
+                    return null
+                }
+                return decoded
             }
         }
 
@@ -59,10 +51,11 @@ object SecureSessionStore {
         val legacyRaw = legacyPrefs.getString(KEY_LEGACY_SESSION, null) ?: return null
         val migrated = runCatching { json.decodeFromString<JellyfinSession>(legacyRaw) }.getOrNull()
         legacyPrefs.edit().remove(KEY_LEGACY_SESSION).apply()
-        if (migrated != null) {
+        if (migrated != null && PanaApiClient.isTransportAllowed(migrated.serverUrl)) {
             writeSession(appCtx, migrated)
+            return migrated
         }
-        return migrated
+        return null
     }
 
     fun writeSession(context: Context, session: JellyfinSession?) {
@@ -74,7 +67,7 @@ object SecureSessionStore {
             .remove(KEY_LEGACY_SESSION)
             .apply()
 
-        if (session == null) {
+        if (session == null || !PanaApiClient.isTransportAllowed(session.serverUrl)) {
             securePrefs.edit().remove(KEY_ENCRYPTED_SESSION).apply()
             return
         }

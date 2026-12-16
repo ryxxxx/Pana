@@ -70,6 +70,24 @@ public sealed class PartialAlbumService
 
         var jobs = await _db.ListUnfinishedJobsAsync(ct);
 
+        // Also include tracks matching the album title in Jellyfin even if grouped under a sibling AlbumId
+        var lookupAlbumTitle = cached?.Title ?? albumTitle;
+        if (!string.IsNullOrWhiteSpace(lookupAlbumTitle) && (cached is null || ownedTracks.Count < cached.Tracks.Count))
+        {
+            var normAlbum = PanaDatabase.NormalizeKey(lookupAlbumTitle);
+            var extraHits = await _jellyfin.SearchOwnedTracksAsync(lookupAlbumTitle, ct);
+            var seenIds = new HashSet<string>(ownedTracks.Select(t => t.ItemId), StringComparer.OrdinalIgnoreCase);
+            var mergedOwned = ownedTracks.ToList();
+            foreach (var hit in extraHits)
+            {
+                if (PanaDatabase.NormalizeKey(hit.AlbumTitle) == normAlbum && seenIds.Add(hit.ItemId))
+                {
+                    mergedOwned.Add(hit);
+                }
+            }
+            ownedTracks = mergedOwned;
+        }
+
         if (cached is not null)
         {
             return MergeCanonicalWithOwned(jellyfinAlbumId, cached, ownedTracks, jobs, fromCache);

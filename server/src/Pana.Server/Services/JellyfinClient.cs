@@ -1,6 +1,9 @@
+using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Options;
+using Pana.Contracts;
 using Pana.Server.Configuration;
 
 namespace Pana.Server.Services;
@@ -33,6 +36,12 @@ public interface IJellyfinClient
     Task<IReadOnlyList<JellyfinOwnedAlbumSummary>> ListOwnedAlbumsAsync(int limit, CancellationToken ct);
     Task<string?> CreatePlaylistAsync(string name, string? userId, IReadOnlyList<string> itemIds, CancellationToken ct);
     Task<bool> AddItemsToPlaylistAsync(string playlistId, string? userId, IReadOnlyList<string> itemIds, CancellationToken ct);
+    Task<(PlaylistCoverUpdateResult Status, string? PrimaryImageTag)> UpdatePlaylistCoverAsync(
+        string playlistId,
+        string? requestingUserId,
+        bool isAdmin,
+        byte[] jpegBytes,
+        CancellationToken ct = default);
     Task TriggerLibraryRefreshAsync(string? pathHint = null, CancellationToken ct = default);
 }
 
@@ -177,6 +186,159 @@ public sealed class JellyfinClient : IJellyfinClient
             _logger.LogDebug(ex, "Failed to append acquired items to Jellyfin playlist {PlaylistId}", playlistId);
             return false;
         }
+    }
+
+    public async Task<(PlaylistCoverUpdateResult Status, string? PrimaryImageTag)> UpdatePlaylistCoverAsync(
+        string playlistId,
+        string? requestingUserId,
+        bool isAdmin,
+        byte[] jpegBytes,
+        CancellationToken ct = default)
+    {
+        if (!IsConfigured || string.IsNullOrWhiteSpace(playlistId) || jpegBytes.Length == 0)
+            return (PlaylistCoverUpdateResult.Failed, null);
+
+        if (!isAdmin && string.IsNullOrWhiteSpace(requestingUserId))
+            return (PlaylistCoverUpdateResult.Forbidden, null);
+
+        var baseUrl = _options.BaseUrl.TrimEnd('/');
+        var escPlaylistId = Uri.EscapeDataString(playlistId);
+
+        try
+        {
+            if (!isAdmin)
+            {
+                var escUserId = Uri.EscapeDataString(requestingUserId!);
+                using var itemReq = CreateAuthedRequest(HttpMethod.Get, $"{baseUrl}/Users/{escUserId}/Items/{escPlaylistId}");
+                using var itemResp = await _http.SendAsync(itemReq, ct);
+                if (itemResp.StatusCode == System.Net.HttpStatusCode.NotFound)
+                    return (PlaylistCoverUpdateResult.NotFound, null);
+                if (!itemResp.IsSuccessStatusCode)
+                    return (PlaylistCoverUpdateResult.Forbidden, null);
+
+                bool canDelete = false;
+                using (var itemDoc = await JsonDocument.ParseAsync(await itemResp.Content.ReadAsStreamAsync(ct), cancellationToken: ct))
+                {
+                    var type = itemDoc.RootElement.TryGetProperty("Type", out var tEl) ? tEl.GetString() : null;
+                    if (!string.Equals(type, "Playlist", StringComparison.OrdinalIgnoreCase))
+                        return (PlaylistCoverUpdateResult.Forbidden, null);
+
+                    canDelete = itemDoc.RootElement.TryGetProperty("CanDelete", out var cdEl)
+                        && cdEl.ValueKind == JsonValueKind.True;
+                }
+
+                if (!canDelete)
+                {
+                    var normalizedCaller = NormalizeJellyfinId(requestingUserId);
+                    bool canEditShare = false;
+                    using var plReq = CreateAuthedRequest(HttpMethod.Get, $"{baseUrl}/Playlists/{escPlaylistId}");
+                    using var plResp = await _http.SendAsync(plReq, ct);
+                    if (plResp.IsSuccessStatusCode)
+                    {
+                        using var plDoc = await JsonDocument.ParseAsync(await plResp.Content.ReadAsStreamAsync(ct), cancellationToken: ct);
+                        if (plDoc.RootElement.TryGetProperty("UserId", out var ownerEl)
+                            && NormalizeJellyfinId(ownerEl.GetString()) == normalizedCaller)
+                        {
+                            canEditShare = true;
+                        }
+                        else if (plDoc.RootElement.TryGetProperty("Shares", out var sharesEl)
+                            && sharesEl.ValueKind == JsonValueKind.Array)
+                        {
+                            foreach (var share in sharesEl.EnumerateArray())
+                            {
+                                var shareUser = share.TryGetProperty("UserId", out var suEl) ? suEl.GetString() : null;
+                                var shareEdit = share.TryGetProperty("CanEdit", out var ceEl) && ceEl.ValueKind == JsonValueKind.True;
+                                if (shareEdit && NormalizeJellyfinId(shareUser) == normalizedCaller)
+                                {
+                                    canEditShare = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    if (!canEditShare)
+                        return (PlaylistCoverUpdateResult.Forbidden, null);
+                }
+            }
+            else
+            {
+                // Even for admins, ensure this endpoint only modifies Playlist items
+                using var plCheckReq = CreateAuthedRequest(HttpMethod.Get, $"{baseUrl}/Playlists/{escPlaylistId}");
+                using var plCheckResp = await _http.SendAsync(plCheckReq, ct);
+                if (plCheckResp.StatusCode == System.Net.HttpStatusCode.NotFound)
+                    return (PlaylistCoverUpdateResult.NotFound, null);
+                if (!plCheckResp.IsSuccessStatusCode)
+                    return (PlaylistCoverUpdateResult.Forbidden, null);
+            }
+
+            var primaryImageUrl = $"{baseUrl}/Items/{escPlaylistId}/Images/Primary";
+
+            // Clear any existing index-0 auto-generated 2x2 collage first
+            try
+            {
+                using var delReq = CreateAuthedRequest(HttpMethod.Delete, primaryImageUrl);
+                using var delResp = await _http.SendAsync(delReq, ct);
+            }
+            catch
+            {
+                // Non-fatal if no prior Primary image existed
+            }
+
+            var base64Payload = Convert.ToBase64String(jpegBytes);
+            using var postReq = CreateAuthedRequest(HttpMethod.Post, primaryImageUrl);
+            postReq.Content = new ByteArrayContent(Encoding.ASCII.GetBytes(base64Payload));
+            postReq.Content.Headers.ContentType = new MediaTypeHeaderValue("image/jpeg");
+
+            using var postResp = await _http.SendAsync(postReq, ct);
+            if (!postResp.IsSuccessStatusCode)
+            {
+                _logger.LogWarning("Jellyfin rejected playlist cover upload for {PlaylistId} with {Status}", playlistId, postResp.StatusCode);
+                return (PlaylistCoverUpdateResult.Failed, null);
+            }
+
+            string? freshTag = null;
+            if (!string.IsNullOrWhiteSpace(requestingUserId))
+            {
+                try
+                {
+                    var escUserId = Uri.EscapeDataString(requestingUserId);
+                    using var tagReq = CreateAuthedRequest(
+                        HttpMethod.Get,
+                        $"{baseUrl}/Users/{escUserId}/Items/{escPlaylistId}?EnableImages=true&EnableImageTypes=Primary");
+                    using var tagResp = await _http.SendAsync(tagReq, ct);
+                    if (tagResp.IsSuccessStatusCode)
+                    {
+                        using var tagDoc = await JsonDocument.ParseAsync(await tagResp.Content.ReadAsStreamAsync(ct), cancellationToken: ct);
+                        if (tagDoc.RootElement.TryGetProperty("ImageTags", out var tagsObj)
+                            && tagsObj.ValueKind == JsonValueKind.Object
+                            && tagsObj.TryGetProperty("Primary", out var pTag))
+                        {
+                            freshTag = pTag.GetString();
+                        }
+                    }
+                }
+                catch
+                {
+                    // Non-fatal; client also appends cache-bust timestamp
+                }
+            }
+
+            return (PlaylistCoverUpdateResult.Updated, freshTag);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to update playlist cover for {PlaylistId}", playlistId);
+            return (PlaylistCoverUpdateResult.Failed, null);
+        }
+    }
+
+    private static string NormalizeJellyfinId(string? rawId)
+    {
+        if (string.IsNullOrWhiteSpace(rawId)) return string.Empty;
+        return Guid.TryParse(rawId, out var g)
+            ? g.ToString("N")
+            : rawId.Trim().Replace("-", "", StringComparison.Ordinal).ToLowerInvariant();
     }
 
     public async Task TriggerLibraryRefreshAsync(string? pathHint = null, CancellationToken ct = default)

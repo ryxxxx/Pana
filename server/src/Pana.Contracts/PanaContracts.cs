@@ -116,7 +116,9 @@ public sealed record AcquireTrackRequest(
     string? Isrc,
     string? RequestedByUserId = null,
     int? ReleaseYear = null,
-    string? TargetJellyfinPlaylistId = null
+    string? TargetJellyfinPlaylistId = null,
+    int? TrackNumber = null,
+    int? DiscNumber = null
 );
 
 public sealed record AcquireAlbumRequest(
@@ -242,3 +244,13 @@ public sealed record PanaHealthDto(
     int CachedAlbumsCount,
     int ActiveJobsCount
 );
+
+public sealed record PlaylistCoverUploadRequest(string JpegBase64);
+
+public enum PlaylistCoverUpdateResult
+{
+    Updated,
+    NotFound,
+    Forbidden,
+    Failed
+}

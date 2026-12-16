@@ -65,10 +65,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -120,6 +124,7 @@ fun PanaArtwork(
     coverUrl: String?,
     size: Dp,
     cornerRadius: Dp = 12.dp,
+    modifier: Modifier = Modifier,
     onBitmapLoaded: ((Bitmap?) -> Unit)? = null
 ) {
     val colors = LocalPanaColors.current
@@ -127,7 +132,7 @@ fun PanaArtwork(
     val context = LocalContext.current
 
     Box(
-        modifier = Modifier
+        modifier = modifier
             .size(size)
             .clip(shape)
             .background(colors.surface)
@@ -585,6 +590,8 @@ fun PanaFloatingBottomChrome(
     onSkipNext: () -> Unit,
     onSkipPrevious: () -> Unit,
     onArtworkLoaded: (String, Bitmap?) -> Unit,
+    miniArtAlpha: Float = 1f,
+    onMiniArtBoundsChanged: ((Offset, Float) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val colors = LocalPanaColors.current
@@ -659,6 +666,14 @@ fun PanaFloatingBottomChrome(
                                 coverUrl = currentTrack.coverUrl,
                                 size = 38.dp,
                                 cornerRadius = 8.dp,
+                                modifier = Modifier
+                                    .onGloballyPositioned { coords ->
+                                        onMiniArtBoundsChanged?.invoke(
+                                            coords.positionInRoot(),
+                                            coords.size.width.toFloat()
+                                        )
+                                    }
+                                    .graphicsLayer { alpha = miniArtAlpha },
                                 onBitmapLoaded = { bmp -> onArtworkLoaded(currentTrack.id, bmp) }
                             )
                             Spacer(Modifier.width(10.dp))

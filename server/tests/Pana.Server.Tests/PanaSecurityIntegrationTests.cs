@@ -330,6 +330,56 @@ public sealed class PanaSecurityIntegrationTests
         Assert.Equal(HttpStatusCode.NotFound, neighborResp.StatusCode);
     }
 
+    [Fact]
+    public async Task ProxyBridge_PlaylistCoverUpload_EnforcesPlaylistOwnershipAndJpegValidation()
+    {
+        await using var pana = new PanaServerSandbox(SharedSecret);
+        await using var bridge = await JellyfinBridgeSandbox.StartAsync(pana, new PluginConfiguration
+        {
+            PanaApiBaseUrl = "http://pana.internal",
+            InternalApiSecret = SharedSecret,
+            AllowNonAdminAcquisitions = false
+        });
+        using var client = bridge.CreateClient();
+
+        // Valid minimal JPEG header (FF D8 FF E0 ...) + padding >= 16 bytes
+        var validJpeg = new byte[32];
+        validJpeg[0] = 0xFF;
+        validJpeg[1] = 0xD8;
+        validJpeg[2] = 0xFF;
+        validJpeg[3] = 0xE0;
+        var validJpegB64 = Convert.ToBase64String(validJpeg);
+
+        // 1. Non-admin owner updating their own playlist ("playlist_alice") succeeds even when AllowNonAdminAcquisitions is false
+        using var ownerReq = new HttpRequestMessage(HttpMethod.Post, "/PanaConnect/playlists/playlist_alice/cover")
+        {
+            Content = JsonContent.Create(new PlaylistCoverUploadRequest(validJpegB64))
+        };
+        AuthenticateTestRequest(ownerReq, userId: "user-alice", isAdmin: false);
+        using var ownerResp = await client.SendAsync(ownerReq);
+        Assert.Equal(HttpStatusCode.OK, ownerResp.StatusCode);
+
+        // 2. Non-admin Bob attempting to overwrite Alice's playlist cover (even if smuggled header claims Alice) -> 403 Forbidden
+        using var bobHijackReq = new HttpRequestMessage(HttpMethod.Post, "/PanaConnect/playlists/playlist_alice/cover")
+        {
+            Content = JsonContent.Create(new PlaylistCoverUploadRequest(validJpegB64))
+        };
+        AuthenticateTestRequest(bobHijackReq, userId: "user-bob", isAdmin: false);
+        bobHijackReq.Headers.Add("X-Jellyfin-User-Id", "user-alice");
+        using var bobHijackResp = await client.SendAsync(bobHijackReq);
+        Assert.Equal(HttpStatusCode.Forbidden, bobHijackResp.StatusCode);
+
+        // 3. Non-JPEG payload (e.g. HTML/script smuggling) -> 400 BadRequest
+        var nonJpegB64 = Convert.ToBase64String("<html>not a jpeg image at all</html>"u8.ToArray());
+        using var badMimeReq = new HttpRequestMessage(HttpMethod.Post, "/PanaConnect/playlists/playlist_alice/cover")
+        {
+            Content = JsonContent.Create(new PlaylistCoverUploadRequest(nonJpegB64))
+        };
+        AuthenticateTestRequest(badMimeReq, userId: "user-alice", isAdmin: false);
+        using var badMimeResp = await client.SendAsync(badMimeReq);
+        Assert.Equal(HttpStatusCode.BadRequest, badMimeResp.StatusCode);
+    }
+
     private static void AuthenticateTestRequest(HttpRequestMessage request, string userId, bool isAdmin)
     {
         request.Headers.Remove(TestJellyfinAuthHandler.UserHeader);
@@ -523,6 +573,23 @@ public sealed class PanaSecurityIntegrationTests
 
         public Task<bool> AddItemsToPlaylistAsync(string playlistId, string? userId, IReadOnlyList<string> itemIds, CancellationToken ct)
             => Task.FromResult(true);
+
+        public Task<(PlaylistCoverUpdateResult Status, string? PrimaryImageTag)> UpdatePlaylistCoverAsync(
+            string playlistId,
+            string? requestingUserId,
+            bool isAdmin,
+            byte[] jpegBytes,
+            CancellationToken ct = default)
+        {
+            if (playlistId == "playlist_alice")
+            {
+                var allowed = isAdmin || string.Equals(requestingUserId, "user-alice", StringComparison.OrdinalIgnoreCase);
+                return Task.FromResult(allowed
+                    ? (PlaylistCoverUpdateResult.Updated, (string?)"fresh-tag-alice")
+                    : (PlaylistCoverUpdateResult.Forbidden, (string?)null));
+            }
+            return Task.FromResult((PlaylistCoverUpdateResult.NotFound, (string?)null));
+        }
 
         public Task TriggerLibraryRefreshAsync(string? pathHint = null, CancellationToken ct = default)
             => Task.CompletedTask;

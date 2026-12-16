@@ -102,8 +102,9 @@ public sealed class SlskdClient
         // Prefer distinct peers so multi-peer fallback tries different users
         return all
             .GroupBy(c => c.Username, StringComparer.OrdinalIgnoreCase)
-            .Select(g => g.OrderByDescending(c => c.Score).First())
+            .Select(g => g.OrderByDescending(c => c.Score).ThenByDescending(c => c.UploadSpeed).First())
             .OrderByDescending(c => c.Score)
+            .ThenByDescending(c => c.UploadSpeed)
             .Take(10)
             .ToList();
     }
@@ -225,6 +226,31 @@ public sealed class SlskdClient
 
         await Task.Delay(TimeSpan.FromMilliseconds(Math.Clamp(_options.SearchWaitMs, 100, 15000)), ct);
 
+        var candidates = await FetchScoredSearchResponsesAsync(searchId, query, expectedDurationMs, ct);
+
+        // Clean up search in slskd
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                using var delReq = CreateRequest(HttpMethod.Delete, $"/api/v0/searches/{searchId}");
+                await _http.SendAsync(delReq);
+            }
+            catch { /* non-fatal */ }
+        });
+
+        return candidates
+            .OrderByDescending(c => c.Score)
+            .ThenByDescending(c => c.UploadSpeed)
+            .ToList();
+    }
+
+    private async Task<List<SlskdCandidate>> FetchScoredSearchResponsesAsync(
+        string searchId,
+        string query,
+        int? expectedDurationMs,
+        CancellationToken ct)
+    {
         using var getReq = CreateRequest(HttpMethod.Get, $"/api/v0/searches/{searchId}/responses");
         using var getResp = await _http.SendAsync(getReq, ct);
         if (!getResp.IsSuccessStatusCode)
@@ -260,28 +286,20 @@ public sealed class SlskdClient
             }
         }
 
-        // Clean up search in slskd
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                using var delReq = CreateRequest(HttpMethod.Delete, $"/api/v0/searches/{searchId}");
-                await _http.SendAsync(delReq);
-            }
-            catch { /* non-fatal */ }
-        });
-
-        return candidates.OrderByDescending(c => c.Score).ToList();
+        return candidates;
     }
 
-    public async Task<bool> EnqueueDownloadAsync(SlskdCandidate candidate, CancellationToken ct = default)
+    public Task<bool> EnqueueDownloadAsync(SlskdCandidate candidate, CancellationToken ct = default)
+        => EnqueueDownloadsBatchAsync(candidate.Username, [candidate], ct);
+
+    public async Task<bool> EnqueueDownloadsBatchAsync(
+        string username,
+        IReadOnlyList<SlskdCandidate> files,
+        CancellationToken ct = default)
     {
-        if (!IsConfigured) return false;
-        using var req = CreateRequest(HttpMethod.Post, $"/api/v0/transfers/downloads/{Uri.EscapeDataString(candidate.Username)}");
-        req.Content = JsonContent.Create(new[]
-        {
-            new { filename = candidate.Filename, size = candidate.SizeBytes }
-        });
+        if (!IsConfigured || files.Count == 0 || string.IsNullOrWhiteSpace(username)) return false;
+        using var req = CreateRequest(HttpMethod.Post, $"/api/v0/transfers/downloads/{Uri.EscapeDataString(username)}");
+        req.Content = JsonContent.Create(files.Select(f => new { filename = f.Filename, size = f.SizeBytes }).ToArray());
         using var resp = await _http.SendAsync(req, ct);
         return resp.IsSuccessStatusCode;
     }

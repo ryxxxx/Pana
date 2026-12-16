@@ -61,7 +61,8 @@ public sealed class AudioTranscoderService
             throw new InvalidOperationException("Refusing to process symbolic link in downloads directory.");
         }
 
-        var safeArtist = SanitizePathSegment(metadata.Artist);
+        var primaryAlbumArtist = SplitArtists(metadata.Artist)[0];
+        var safeArtist = SanitizePathSegment(primaryAlbumArtist);
         var safeAlbum = SanitizePathSegment(string.IsNullOrWhiteSpace(metadata.Album) ? "Singles" : metadata.Album);
         var safeTitle = SanitizePathSegment(metadata.Title);
 

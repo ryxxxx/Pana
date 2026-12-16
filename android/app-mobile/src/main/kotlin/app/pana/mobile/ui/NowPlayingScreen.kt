@@ -9,6 +9,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -17,6 +18,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -38,7 +40,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
@@ -71,6 +72,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -87,7 +89,11 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp as lerpColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
@@ -101,7 +107,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
@@ -119,7 +125,7 @@ import coil3.request.crossfade
 import kotlinx.coroutines.launch
 import java.util.Locale
 import kotlin.math.abs
-import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 private enum class NowPlayingPane {
     ARTWORK,
@@ -129,6 +135,7 @@ private enum class NowPlayingPane {
 
 @Composable
 fun NowPlayingOverlay(
+    isOpen: Boolean,
     track: Track,
     queue: List<Track>,
     currentIndex: Int,
@@ -139,9 +146,12 @@ fun NowPlayingOverlay(
     isLoadingLyrics: Boolean,
     positionMs: Long,
     durationMs: Long,
+    miniArtOriginInRoot: Offset?,
+    miniArtSizePxHint: Float?,
+    onOpenFractionChanged: (Float) -> Unit,
     onDismiss: () -> Unit,
     onOpenAlbum: (String) -> Unit,
-    onOpenArtist: (String) -> Unit,
+    onOpenArtist: (Track) -> Unit,
     onToggleFavorite: (Track) -> Unit,
     onOpenTrackMenu: (Track) -> Unit,
     onTogglePlay: () -> Unit,
@@ -166,7 +176,7 @@ fun NowPlayingOverlay(
     val isSubPane = pane != NowPlayingPane.ARTWORK
 
     // System back inside Lyrics or Queue morphs smoothly back to Artwork first
-    BackHandler(enabled = isSubPane) {
+    BackHandler(enabled = isOpen && isSubPane) {
         pane = NowPlayingPane.ARTWORK
     }
 
@@ -176,23 +186,132 @@ fun NowPlayingOverlay(
         label = "player_subpane_morph"
     )
 
-    // Swipe-down-to-dismiss gesture on artwork/header
+    // Unified open/close progression (0f = docked at mini-player thumbnail, 1f = full Now Playing)
+    val openAnim = remember { Animatable(0f) }
     val dragOffsetY = remember { Animatable(0f) }
-    val dismissThresholdPx = with(density) { 110.dp.toPx() }
+    val defaultDragRangePx = with(density) { 540.dp.toPx() }.coerceAtLeast(1f)
+    var measuredDragRangePx by remember { mutableFloatStateOf(defaultDragRangePx) }
+    var lastDismissVelocityPx by remember { mutableFloatStateOf(0f) }
+    val dismissThresholdPx = with(density) { 100.dp.toPx() }
+    val minFlingDistancePx = with(density) { 24.dp.toPx() }
+    val dismissVelocityThresholdPx = with(density) { 800.dp.toPx() }
+
+    LaunchedEffect(isOpen) {
+        if (isOpen) {
+            lastDismissVelocityPx = 0f
+            dragOffsetY.snapTo(0f)
+            openAnim.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(durationMillis = 285, easing = FastOutSlowInEasing)
+            )
+        } else {
+            val remaining = openAnim.value.coerceIn(0f, 1f)
+            if (remaining > 0.002f) {
+                val range = measuredDragRangePx.coerceAtLeast(1f)
+                val speedFactor = (1f + (lastDismissVelocityPx.coerceAtLeast(0f) / range) * 0.22f).coerceIn(1f, 2.5f)
+                val closeDurationMs = ((225f * sqrt(remaining)) / speedFactor).toInt().coerceIn(40, 225)
+                openAnim.animateTo(
+                    targetValue = 0f,
+                    animationSpec = tween(durationMillis = closeDurationMs, easing = LinearOutSlowInEasing)
+                )
+            } else {
+                openAnim.snapTo(0f)
+            }
+            lastDismissVelocityPx = 0f
+            dragOffsetY.snapTo(0f)
+            pane = NowPlayingPane.ARTWORK
+        }
+    }
+
+    val activeDragRangePx = measuredDragRangePx.coerceAtLeast(1f)
+    val dragProgress = (dragOffsetY.value / activeDragRangePx).coerceIn(0f, 1f)
+    val effectiveOpen = (openAnim.value * (1f - dragProgress)).coerceIn(0f, 1f)
+
+    LaunchedEffect(effectiveOpen) {
+        onOpenFractionChanged(effectiveOpen)
+    }
+    DisposableEffect(Unit) {
+        onDispose { onOpenFractionChanged(0f) }
+    }
+
+    if (!isOpen && openAnim.value <= 0.001f) {
+        return
+    }
+
+    fun settleDismissDrag(velocityY: Float) {
+        scope.launch {
+            val pulledEnough = dragOffsetY.value >= dismissThresholdPx
+            val flungDown = dragOffsetY.value >= minFlingDistancePx && velocityY >= dismissVelocityThresholdPx
+            if (pulledEnough || flungDown) {
+                // Lock openAnim to exact 1:1 finger-dragged progress and carry momentum smoothly into dock
+                val range = measuredDragRangePx.coerceAtLeast(1f)
+                val currentEffective = (openAnim.value * (1f - (dragOffsetY.value / range).coerceIn(0f, 1f))).coerceIn(0f, 1f)
+                lastDismissVelocityPx = velocityY.coerceAtLeast(0f)
+                openAnim.snapTo(currentEffective)
+                dragOffsetY.snapTo(0f)
+                onDismiss()
+            } else {
+                dragOffsetY.animateTo(
+                    targetValue = 0f,
+                    animationSpec = spring(
+                        dampingRatio = Spring.DampingRatioNoBouncy,
+                        stiffness = Spring.StiffnessMedium
+                    )
+                )
+            }
+        }
+    }
+
     val dismissDragState = rememberDraggableState { delta ->
+        if (!isOpen) return@rememberDraggableState
         scope.launch {
             dragOffsetY.snapTo((dragOffsetY.value + delta).coerceAtLeast(0f))
+        }
+    }
+
+    // NestedScroll handoff so pulling down anywhere inside Lyrics or Queue (when at top) smoothly closes the player
+    val sheetNestedScroll = remember(isOpen) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (!isOpen) return Offset.Zero
+                if (source == NestedScrollSource.UserInput && available.y < 0f && dragOffsetY.value > 0f) {
+                    val consumedY = available.y.coerceAtLeast(-dragOffsetY.value)
+                    scope.launch {
+                        dragOffsetY.snapTo((dragOffsetY.value + consumedY).coerceAtLeast(0f))
+                    }
+                    return Offset(0f, consumedY)
+                }
+                return Offset.Zero
+            }
+
+            override fun onPostScroll(
+                consumed: Offset,
+                available: Offset,
+                source: NestedScrollSource
+            ): Offset {
+                if (!isOpen) return Offset.Zero
+                if (source == NestedScrollSource.UserInput && available.y > 0f) {
+                    scope.launch {
+                        dragOffsetY.snapTo((dragOffsetY.value + available.y).coerceAtLeast(0f))
+                    }
+                    return Offset(0f, available.y)
+                }
+                return Offset.Zero
+            }
+
+            override suspend fun onPreFling(available: Velocity): Velocity {
+                if (dragOffsetY.value > 0f) {
+                    settleDismissDrag(available.y)
+                    return available
+                }
+                return Velocity.Zero
+            }
         }
     }
 
     // Horizontal swipe on expanded artwork to skip tracks
     val artSwipeX = remember { Animatable(0f) }
     val artSkipThresholdPx = with(density) { 68.dp.toPx() }
-    val artSwipeState = rememberDraggableState { delta ->
-        scope.launch {
-            artSwipeX.snapTo((artSwipeX.value + delta * 0.7f).coerceIn(-artSkipThresholdPx * 1.35f, artSkipThresholdPx * 1.35f))
-        }
-    }
 
     val highResCoverUrl = remember(track.coverUrl) {
         track.coverUrl?.replace("maxWidth=500", "maxWidth=1000")
@@ -207,11 +326,21 @@ fun NowPlayingOverlay(
         else emptyList()
     }
 
+    val interactive = isOpen && effectiveOpen > 0.8f
+    val backdropAlpha = ((effectiveOpen - 0.06f) / 0.90f).coerceIn(0f, 1f)
+    val chromeAlpha = ((effectiveOpen - 0.16f) / 0.84f).coerceIn(0f, 1f)
+    val chromeSlideYPx = (1f - effectiveOpen) * with(density) { 88.dp.toPx() }
+
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
-            .offset { IntOffset(0, dragOffsetY.value.roundToInt()) }
-            .background(colors.bg)
+            .nestedScroll(sheetNestedScroll)
+            .pointerInput(isOpen) {
+                // Consume background taps while open so touches don't leak through to underlying lists
+                if (isOpen) {
+                    detectTapGestures { }
+                }
+            }
     ) {
         val screenWidthDp = maxWidth
         val screenHeightDp = maxHeight
@@ -235,13 +364,47 @@ fun NowPlayingOverlay(
         val compactArtXPx = with(density) { compactArtX.toPx() }
         val compactArtYPx = with(density) { compactArtY.toPx() }
 
-        val targetScale = (compactArtSizePx / expandedArtSizePx).coerceIn(0.1f, 1f)
-        val artScale = lerp(1f, targetScale, morph)
-        val artTx = lerp(expandedArtXPx + artSwipeX.value, compactArtXPx, morph)
-        val artTy = lerp(expandedArtYPx, compactArtYPx, morph)
+        // Full-player artwork state (interpolating between expanded center and Lyrics/Queue compact header)
+        val subScale = (compactArtSizePx / expandedArtSizePx).coerceIn(0.1f, 1f)
+        val fullScale = lerp(1f, subScale, morph)
+        val fullTx = lerp(expandedArtXPx + artSwipeX.value, compactArtXPx, morph)
+        val fullTy = lerp(expandedArtYPx, compactArtYPx, morph)
+        val fullCornerDpVal = lerp(18f, 10f, morph)
 
-        val artworkModeAlpha = (1f - morph * 1.7f).coerceIn(0f, 1f)
-        val subPaneAlpha = ((morph - 0.15f) / 0.85f).coerceIn(0f, 1f)
+        // Mini-player origin (measured directly from PanaFloatingBottomChrome)
+        val fallbackMiniSizePx = with(density) { 38.dp.toPx() }
+        val miniSizePx = (miniArtSizePxHint ?: fallbackMiniSizePx).coerceAtLeast(1f)
+        val miniScale = (miniSizePx / expandedArtSizePx).coerceIn(0.05f, 1f)
+        val miniOrigin = miniArtOriginInRoot ?: Offset(
+            x = with(density) { 28.dp.toPx() },
+            y = with(density) { (screenHeightDp - navBottom - 114.dp).toPx() }
+        )
+
+        val minTravelPx = with(density) { 240.dp.toPx() }
+        val actualTravelPx = (miniOrigin.y - fullTy).coerceAtLeast(minTravelPx)
+        if (abs(measuredDragRangePx - actualTravelPx) > 1f) {
+            measuredDragRangePx = actualTravelPx
+        }
+
+        // Unified GPU transform interpolating seamlessly from Mini-Player <-> Full Player / Sub-Pane
+        val artScale = lerp(miniScale, fullScale, effectiveOpen)
+        val artTx = lerp(miniOrigin.x, fullTx, effectiveOpen)
+        val artTy = lerp(miniOrigin.y, fullTy, effectiveOpen)
+        val desiredVisualCornerDp = lerp(8f, fullCornerDpVal, effectiveOpen)
+        val compensatedCornerShape = RoundedCornerShape((desiredVisualCornerDp / artScale.coerceAtLeast(0.08f)).dp)
+        val compensatedBorderWidth = (1f / artScale.coerceAtLeast(0.08f)).dp
+        val morphBorderColor = lerpColor(colors.border, colors.text.copy(alpha = 0.14f), effectiveOpen)
+
+        val artworkModeAlpha = ((1f - morph * 1.7f).coerceIn(0f, 1f) * chromeAlpha).coerceIn(0f, 1f)
+        val subPaneAlpha = (((morph - 0.15f) / 0.85f).coerceIn(0f, 1f) * chromeAlpha).coerceIn(0f, 1f)
+
+        // 0. Solid pitch-black backdrop fading smoothly with open/drag fraction
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer { alpha = backdropAlpha }
+                .background(colors.bg)
+        )
 
         // 1. Rich radial accent bleed radiating outward from behind the cover into pure #000000
         val centerXPx = with(density) { (screenWidthDp / 2f).toPx() }
@@ -265,25 +428,21 @@ fun NowPlayingOverlay(
                 )
         )
 
-        // 2. Top drag handle pill (both draggable AND clickable to dismiss / step back)
+        // 2. Top drag handle pill — always closes the full player cleanly (whether in Artwork, Lyrics, or Queue)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .statusBarsPadding()
-                .clickable {
-                    if (isSubPane) pane = NowPlayingPane.ARTWORK else onDismiss()
+                .graphicsLayer {
+                    alpha = chromeAlpha
+                    translationY = chromeSlideYPx
                 }
+                .clickable(enabled = interactive) { onDismiss() }
                 .draggable(
                     state = dismissDragState,
                     orientation = Orientation.Vertical,
-                    onDragStopped = {
-                        scope.launch {
-                            if (dragOffsetY.value >= dismissThresholdPx) {
-                                if (isSubPane) pane = NowPlayingPane.ARTWORK else onDismiss()
-                            }
-                            dragOffsetY.animateTo(0f, spring(stiffness = Spring.StiffnessMediumLow))
-                        }
-                    }
+                    enabled = isOpen,
+                    onDragStopped = { velocity -> settleDismissDrag(velocity) }
                 )
                 .padding(top = 10.dp, bottom = 10.dp)
                 .zIndex(3f),
@@ -305,16 +464,32 @@ fun NowPlayingOverlay(
                 .zIndex(if (isSubPane) 2f else 0f)
                 .graphicsLayer {
                     alpha = subPaneAlpha
-                    translationY = (1f - morph) * 44f
+                    translationY = (1f - morph) * 44f + chromeSlideYPx
                 }
                 .padding(top = compactArtY)
         ) {
-            // Compact Top Now Playing Header (tap cover/title to morph back to Artwork)
+            // Compact Top Now Playing Header (tap cover/title to morph back to Artwork; drag down anywhere here to close player)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(compactArtSize)
-                    .clickable(enabled = isSubPane) { pane = NowPlayingPane.ARTWORK }
+                    .draggable(
+                        state = dismissDragState,
+                        orientation = Orientation.Vertical,
+                        enabled = isOpen && isSubPane,
+                        onDragStopped = { velocity -> settleDismissDrag(velocity) }
+                    )
+                    .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    enabled = interactive
+                ) {
+                    if (isSubPane) {
+                        pane = NowPlayingPane.ARTWORK
+                    } else {
+                        onTogglePlay()
+                    }
+                }
                     .padding(start = compactArtX + compactArtSize + 12.dp, end = 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
@@ -341,7 +516,7 @@ fun NowPlayingOverlay(
                         onClick = {
                             pane = if (pane == NowPlayingPane.LYRICS) NowPlayingPane.QUEUE else NowPlayingPane.LYRICS
                         },
-                        enabled = isSubPane
+                        enabled = interactive && isSubPane
                     ) {
                         Icon(
                             imageVector = if (pane == NowPlayingPane.LYRICS) Icons.AutoMirrored.Rounded.QueueMusic else Icons.Rounded.Lyrics,
@@ -350,7 +525,7 @@ fun NowPlayingOverlay(
                             modifier = Modifier.size(22.dp)
                         )
                     }
-                    IconButton(onClick = onTogglePlay, enabled = isSubPane) {
+                    IconButton(onClick = onTogglePlay, enabled = interactive && isSubPane) {
                         Icon(
                             imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                             contentDescription = stringResource(R.string.cd_play_pause),
@@ -369,6 +544,8 @@ fun NowPlayingOverlay(
                     isLoading = isLoadingLyrics,
                     positionMs = positionMs,
                     bottomPadding = navBottom + 28.dp,
+                    dismissDragState = dismissDragState,
+                    onSettleDismiss = ::settleDismissDrag,
                     onSeekTo = onSeekTo,
                     modifier = Modifier.weight(1f)
                 )
@@ -376,6 +553,12 @@ fun NowPlayingOverlay(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .draggable(
+                            state = dismissDragState,
+                            orientation = Orientation.Vertical,
+                            enabled = isOpen && isSubPane,
+                            onDragStopped = { velocity -> settleDismissDrag(velocity) }
+                        )
                         .padding(horizontal = 20.dp, vertical = 6.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
@@ -384,7 +567,7 @@ fun NowPlayingOverlay(
                     if (upcomingTracks.isNotEmpty()) {
                         TextButton(
                             onClick = onClearUpcomingQueue,
-                            enabled = isSubPane,
+                            enabled = interactive && isSubPane,
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
                         ) {
                             Text(
@@ -403,7 +586,13 @@ fun NowPlayingOverlay(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .weight(1f),
+                            .weight(1f)
+                            .draggable(
+                                state = dismissDragState,
+                                orientation = Orientation.Vertical,
+                                enabled = isOpen && isSubPane,
+                                onDragStopped = { velocity -> settleDismissDrag(velocity) }
+                            ),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
@@ -436,18 +625,13 @@ fun NowPlayingOverlay(
                     .zIndex(if (!isSubPane) 2f else 1f)
                     .graphicsLayer {
                         alpha = artworkModeAlpha
-                        translationY = morph * 36f
+                        translationY = morph * 36f + chromeSlideYPx
                     }
                     .draggable(
                         state = dismissDragState,
                         orientation = Orientation.Vertical,
-                        enabled = !isSubPane,
-                        onDragStopped = {
-                            scope.launch {
-                                if (dragOffsetY.value >= dismissThresholdPx) onDismiss()
-                                dragOffsetY.animateTo(0f, spring(stiffness = Spring.StiffnessMediumLow))
-                            }
-                        }
+                        enabled = isOpen && !isSubPane,
+                        onDragStopped = { velocity -> settleDismissDrag(velocity) }
                     )
                     .navigationBarsPadding()
                     .padding(horizontal = 28.dp)
@@ -483,7 +667,7 @@ fun NowPlayingOverlay(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.clickable(enabled = !isSubPane && track.artist.isNotBlank()) {
-                                onOpenArtist(track.artist)
+                                onOpenArtist(track)
                             }
                         )
                     }
@@ -638,7 +822,7 @@ fun NowPlayingOverlay(
             }
         }
 
-        // 5. Shared Morphing Artwork Card — 100% GPU graphicsLayer transform + horizontal track-skip swipe
+        // 5. Shared Morphing Artwork Card — GPU graphicsLayer transform across Mini <-> Full <-> Sub-Pane
         Box(
             modifier = Modifier
                 .size(expandedArtSize)
@@ -650,28 +834,83 @@ fun NowPlayingOverlay(
                     translationX = artTx
                     translationY = artTy
                 }
-                .clip(RoundedCornerShape(18.dp))
+                .clip(compensatedCornerShape)
                 .background(colors.surface)
-                .border(1.dp, colors.text.copy(alpha = 0.12f), RoundedCornerShape(18.dp))
-                .draggable(
-                    state = artSwipeState,
-                    orientation = Orientation.Horizontal,
-                    enabled = !isSubPane,
-                    onDragStopped = {
-                        val delta = artSwipeX.value
-                        scope.launch {
-                            if (delta <= -artSkipThresholdPx) {
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                onNext()
-                            } else if (delta >= artSkipThresholdPx) {
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                onPrev()
+                .border(compensatedBorderWidth, morphBorderColor, compensatedCornerShape)
+                .pointerInput(isOpen, isSubPane) {
+                    if (!isOpen) return@pointerInput
+                    var lockedHorizontal: Boolean? = null
+                    var lastVertVelocity = 0f
+                    var lastTimestampMs = 0L
+                    detectDragGestures(
+                        onDragStart = {
+                            lockedHorizontal = null
+                            lastVertVelocity = 0f
+                            lastTimestampMs = 0L
+                        },
+                        onDrag = { change, dragAmount ->
+                            if (lockedHorizontal == null) {
+                                lockedHorizontal = !isSubPane && abs(dragAmount.x) > abs(dragAmount.y)
                             }
-                            artSwipeX.animateTo(0f, spring(stiffness = Spring.StiffnessMediumLow))
+                            change.consume()
+                            val now = change.uptimeMillis
+                            val dtSec = if (lastTimestampMs > 0L && now > lastTimestampMs) {
+                                (now - lastTimestampMs) / 1000f
+                            } else 0.016f
+                            lastTimestampMs = now
+
+                            if (lockedHorizontal == true) {
+                                scope.launch {
+                                    artSwipeX.snapTo(
+                                        (artSwipeX.value + dragAmount.x * 0.7f)
+                                            .coerceIn(-artSkipThresholdPx * 1.35f, artSkipThresholdPx * 1.35f)
+                                    )
+                                }
+                            } else {
+                                lastVertVelocity = dragAmount.y / dtSec.coerceAtLeast(0.004f)
+                                scope.launch {
+                                    dragOffsetY.snapTo((dragOffsetY.value + dragAmount.y).coerceAtLeast(0f))
+                                }
+                            }
+                        },
+                        onDragEnd = {
+                            if (lockedHorizontal == true) {
+                                val delta = artSwipeX.value
+                                scope.launch {
+                                    if (delta <= -artSkipThresholdPx) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        onNext()
+                                    } else if (delta >= artSkipThresholdPx) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        onPrev()
+                                    }
+                                    artSwipeX.animateTo(0f, spring(stiffness = Spring.StiffnessMediumLow))
+                                }
+                            } else if (lockedHorizontal == false) {
+                                settleDismissDrag(lastVertVelocity)
+                            }
+                            lockedHorizontal = null
+                        },
+                        onDragCancel = {
+                            scope.launch {
+                                artSwipeX.animateTo(0f, spring(stiffness = Spring.StiffnessMediumLow))
+                                dragOffsetY.animateTo(0f, spring(stiffness = Spring.StiffnessMediumLow))
+                            }
+                            lockedHorizontal = null
                         }
+                    )
+                }
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    enabled = interactive
+                ) {
+                    if (isSubPane) {
+                        pane = NowPlayingPane.ARTWORK
+                    } else {
+                        onTogglePlay()
                     }
-                )
-                .clickable(enabled = isSubPane) { pane = NowPlayingPane.ARTWORK }
+                }
         ) {
             if (!highResCoverUrl.isNullOrBlank()) {
                 AsyncImage(
@@ -706,6 +945,8 @@ private fun SyncedLyricsPane(
     isLoading: Boolean,
     positionMs: Long,
     bottomPadding: androidx.compose.ui.unit.Dp,
+    dismissDragState: androidx.compose.foundation.gestures.DraggableState,
+    onSettleDismiss: (Float) -> Unit,
     onSeekTo: (Long) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -733,6 +974,11 @@ private fun SyncedLyricsPane(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .draggable(
+                    state = dismissDragState,
+                    orientation = Orientation.Vertical,
+                    onDragStopped = { velocity -> onSettleDismiss(velocity) }
+                )
                 .padding(horizontal = 20.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -742,7 +988,16 @@ private fun SyncedLyricsPane(
 
         when {
             isLoading -> {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .draggable(
+                            state = dismissDragState,
+                            orientation = Orientation.Vertical,
+                            onDragStopped = { velocity -> onSettleDismiss(velocity) }
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         CircularProgressIndicator(color = colors.accent, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
                         Text(stringResource(R.string.np_lyrics_loading), color = colors.muted, fontSize = 13.sp)
@@ -751,7 +1006,16 @@ private fun SyncedLyricsPane(
             }
 
             lyrics == null || lyrics.lines.isEmpty() -> {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .draggable(
+                            state = dismissDragState,
+                            orientation = Orientation.Vertical,
+                            onDragStopped = { velocity -> onSettleDismiss(velocity) }
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
                     Text(stringResource(R.string.np_lyrics_empty), color = colors.muted, fontSize = 13.sp)
                 }
             }

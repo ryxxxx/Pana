@@ -62,10 +62,17 @@ data class Track(
     val playlistItemId: String? = null
 ) {
     val allArtists: List<String>
-        get() = if (artists.isNotEmpty()) artists
-        else artist.split(", ", " & ", " feat. ", " ft. ")
-            .map { it.trim() }
-            .filter { it.isNotBlank() }
+        get() {
+            val rawList = if (artists.isNotEmpty()) {
+                artists.flatMap { it.split(" feat. ", " ft. ", " featuring ", ignoreCase = true) }
+            } else {
+                artist.split(", ", " & ", " feat. ", " ft. ", " featuring ", "; ", ignoreCase = true)
+            }
+            return rawList
+                .map { it.trim() }
+                .filter { it.isNotBlank() }
+                .distinctBy { it.lowercase() }
+        }
 }
 
 @Serializable
@@ -101,10 +108,8 @@ data class OfflineAudioConfig(
     val downloadMode: OfflineDownloadMode = OfflineDownloadMode.FAVOURITES_ONLY,
     val autoDownloadUnpinned: Boolean = true,
     val maxUnpinnedStorageGb: Int = 24,
-    val preferDirectPlayServerOpus: Boolean = true,
-    val clientTranscodeBitrateKbps: Int = 160,
-    val wifiOnly: Boolean = true,
-    val softTransitions: Boolean = true
+    val clientTranscodeBitrateKbps: Int = 0,
+    val wifiOnly: Boolean = true
 )
 
 @Serializable

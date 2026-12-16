@@ -1,10 +1,9 @@
 package app.pana.mobile.ui
 
-import android.content.Context
-import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.media.audiofx.AudioEffect
+import android.graphics.ImageDecoder
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -730,9 +729,26 @@ fun EditPlaylistSheet(
     ) { uri ->
         if (uri != null) {
             runCatching {
-                context.contentResolver.openInputStream(uri)?.use { stream ->
-                    val rawBmp = BitmapFactory.decodeStream(stream) ?: return@use
-                    val maxDim = 900
+                val maxDim = 900
+                val rawBmp: Bitmap? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    val src = ImageDecoder.createSource(context.contentResolver, uri)
+                    ImageDecoder.decodeBitmap(src) { decoder, info, _ ->
+                        decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                        val maxSrc = maxOf(info.size.width, info.size.height)
+                        if (maxSrc > maxDim) {
+                            val ratio = maxDim.toFloat() / maxSrc.toFloat()
+                            decoder.setTargetSize(
+                                (info.size.width * ratio).toInt().coerceAtLeast(1),
+                                (info.size.height * ratio).toInt().coerceAtLeast(1)
+                            )
+                        }
+                    }
+                } else {
+                    context.contentResolver.openInputStream(uri)?.use { stream ->
+                        BitmapFactory.decodeStream(stream)
+                    }
+                }
+                if (rawBmp != null) {
                     val scaled = if (rawBmp.width > maxDim || rawBmp.height > maxDim) {
                         val ratio = maxDim.toFloat() / maxOf(rawBmp.width, rawBmp.height).toFloat()
                         Bitmap.createScaledBitmap(
@@ -743,7 +759,7 @@ fun EditPlaylistSheet(
                         )
                     } else rawBmp
                     val baos = ByteArrayOutputStream()
-                    scaled.compress(Bitmap.CompressFormat.JPEG, 85, baos)
+                    scaled.compress(Bitmap.CompressFormat.JPEG, 88, baos)
                     pickedPreviewBitmap = scaled
                     pickedJpegBytes = baos.toByteArray()
                 }
@@ -1040,22 +1056,5 @@ fun AddToPlaylistSheet(
                 }
             }
         }
-    }
-}
-
-fun openSystemEqualizer(
-    context: Context,
-    audioSessionId: Int,
-    onUnavailable: () -> Unit
-) {
-    val eqIntent = Intent(AudioEffect.ACTION_DISPLAY_AUDIO_EFFECT_CONTROL_PANEL).apply {
-        putExtra(AudioEffect.EXTRA_PACKAGE_NAME, context.packageName)
-        putExtra(AudioEffect.EXTRA_AUDIO_SESSION, audioSessionId)
-        putExtra(AudioEffect.EXTRA_CONTENT_TYPE, AudioEffect.CONTENT_TYPE_MUSIC)
-    }
-    if (eqIntent.resolveActivity(context.packageManager) != null) {
-        runCatching { context.startActivity(eqIntent) }.onFailure { onUnavailable() }
-    } else {
-        onUnavailable()
     }
 }
