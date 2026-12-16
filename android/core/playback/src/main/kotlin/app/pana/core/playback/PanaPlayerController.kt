@@ -11,6 +11,7 @@ import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import app.pana.core.model.Track
+import app.pana.core.network.PanaApiClient
 import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -26,12 +27,6 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
 
-enum class PanaRepeatMode {
-    OFF,
-    ALL,
-    ONE
-}
-
 data class PlaybackState(
     val currentTrack: Track? = null,
     val queue: List<Track> = emptyList(),
@@ -40,7 +35,7 @@ data class PlaybackState(
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
     val shuffleEnabled: Boolean = false,
-    val repeatMode: PanaRepeatMode = PanaRepeatMode.OFF
+    val audioSessionId: Int = 0
 ) {
     val progressFraction: Float
         get() = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
@@ -68,8 +63,7 @@ class PanaPlayerController(context: Context) {
         val startIndex: Int,
         val startPositionMs: Long,
         val autoPlay: Boolean,
-        val shuffleEnabled: Boolean,
-        val repeatMode: PanaRepeatMode
+        val shuffleEnabled: Boolean
     )
 
     private val _state = MutableStateFlow(PlaybackState())
@@ -88,10 +82,6 @@ class PanaPlayerController(context: Context) {
         override fun onPlaybackStateChanged(playbackState: Int) {
             syncFromPlayer()
         }
-
-        override fun onRepeatModeChanged(repeatMode: Int) {
-            _state.update { it.copy(repeatMode = fromPlayerRepeatMode(repeatMode)) }
-        }
     }
 
     init {
@@ -103,6 +93,8 @@ class PanaPlayerController(context: Context) {
                 runCatching { future.get() }.onSuccess { mc ->
                     controller = mc
                     mc.addListener(listener)
+                    val sessionAudioId = mc.sessionExtras.getInt(PanaPlaybackService.EXTRA_AUDIO_SESSION_ID, 0)
+                    _state.update { it.copy(audioSessionId = sessionAudioId) }
                     val pending = pendingPlayRequest
                     if (pending != null) {
                         pendingPlayRequest = null
@@ -129,7 +121,6 @@ class PanaPlayerController(context: Context) {
         val current = _state.value
         val selected = playable[rawStartIndex]
 
-        // If shuffle is already active, keep the tapped track first and shuffle the rest of the context
         val queueToPlay: List<Track>
         val startIndex: Int
         if (current.shuffleEnabled && playable.size > 1) {
@@ -155,8 +146,7 @@ class PanaPlayerController(context: Context) {
             startIndex = startIndex,
             startPositionMs = 0L,
             autoPlay = true,
-            shuffleEnabled = current.shuffleEnabled,
-            repeatMode = current.repeatMode
+            shuffleEnabled = current.shuffleEnabled
         )
 
         val mc = controller
@@ -191,8 +181,7 @@ class PanaPlayerController(context: Context) {
             startIndex = 0,
             startPositionMs = 0L,
             autoPlay = true,
-            shuffleEnabled = true,
-            repeatMode = current.repeatMode
+            shuffleEnabled = true
         )
 
         val mc = controller
@@ -207,8 +196,7 @@ class PanaPlayerController(context: Context) {
         tracks: List<Track>,
         startIndex: Int,
         positionMs: Long,
-        shuffleEnabled: Boolean,
-        repeatMode: PanaRepeatMode
+        shuffleEnabled: Boolean
     ) {
         val playable = tracks.filter { it.isAvailableOnJellyfin || hasLocalFile(it) }
         if (playable.isEmpty()) return
@@ -217,24 +205,24 @@ class PanaPlayerController(context: Context) {
         val selected = playable[safeIdx]
         val safePos = positionMs.coerceAtLeast(0L)
 
-        _state.value = PlaybackState(
-            currentTrack = selected,
-            queue = playable,
-            currentIndex = safeIdx,
-            isPlaying = false,
-            positionMs = safePos,
-            durationMs = selected.durationMs,
-            shuffleEnabled = shuffleEnabled,
-            repeatMode = repeatMode
-        )
+        _state.update { prev ->
+            prev.copy(
+                currentTrack = selected,
+                queue = playable,
+                currentIndex = safeIdx,
+                isPlaying = false,
+                positionMs = safePos,
+                durationMs = selected.durationMs,
+                shuffleEnabled = shuffleEnabled
+            )
+        }
 
         val request = PendingLoadRequest(
             tracks = playable,
             startIndex = safeIdx,
             startPositionMs = safePos,
             autoPlay = false,
-            shuffleEnabled = shuffleEnabled,
-            repeatMode = repeatMode
+            shuffleEnabled = shuffleEnabled
         )
 
         val mc = controller
@@ -252,9 +240,9 @@ class PanaPlayerController(context: Context) {
         if (mediaItems.isEmpty()) return
 
         val resolvedIndex = req.startIndex.coerceIn(0, mediaItems.lastIndex)
-        // Always keep Media3 linear so Up Next UI, drag reorder & context shuffle stay 1:1 in sync
         mc.shuffleModeEnabled = false
-        mc.repeatMode = toPlayerRepeatMode(req.repeatMode)
+        mc.repeatMode = Player.REPEAT_MODE_OFF
+        mc.volume = 1f
         mc.setMediaItems(mediaItems, resolvedIndex, req.startPositionMs)
         mc.prepare()
         if (req.autoPlay) {
@@ -265,12 +253,6 @@ class PanaPlayerController(context: Context) {
         }
     }
 
-    /**
-     * Context-aware shuffle:
-     * - Turning Shuffle ON reshuffles all other tracks from the originating album/playlist context
-     *   into Up Next without interrupting the currently playing track.
-     * - Turning Shuffle OFF restores the original album/playlist order after the current track.
-     */
     fun toggleShuffle() {
         val current = _state.value
         val nextShuffle = !current.shuffleEnabled
@@ -311,16 +293,6 @@ class PanaPlayerController(context: Context) {
         }
     }
 
-    fun cycleRepeatMode() {
-        val next = when (_state.value.repeatMode) {
-            PanaRepeatMode.OFF -> PanaRepeatMode.ALL
-            PanaRepeatMode.ALL -> PanaRepeatMode.ONE
-            PanaRepeatMode.ONE -> PanaRepeatMode.OFF
-        }
-        _state.update { it.copy(repeatMode = next) }
-        controller?.repeatMode = toPlayerRepeatMode(next)
-    }
-
     fun moveQueueItem(fromIndex: Int, toIndex: Int) {
         val current = _state.value
         if (fromIndex !in current.queue.indices || toIndex !in current.queue.indices || fromIndex == toIndex) return
@@ -345,7 +317,44 @@ class PanaPlayerController(context: Context) {
 
     fun togglePlayPause() {
         val mc = controller ?: return
-        if (mc.isPlaying) mc.pause() else mc.play()
+        if (mc.isPlaying) {
+            mc.pause()
+        } else {
+            mc.volume = 1f
+            mc.play()
+        }
+    }
+
+    fun pause() {
+        controller?.pause()
+    }
+
+    fun setVolume(volume: Float) {
+        controller?.volume = volume.coerceIn(0f, 1f)
+    }
+
+    fun clearUpcomingQueue() {
+        val current = _state.value
+        val curIdx = current.currentIndex
+        if (curIdx !in current.queue.indices) return
+        val kept = current.queue.subList(0, curIdx + 1).toList()
+        _state.update { it.copy(queue = kept) }
+        val mc = controller ?: return
+        val removeFrom = (curIdx + 1).coerceAtMost(mc.mediaItemCount)
+        if (removeFrom < mc.mediaItemCount) {
+            mc.removeMediaItems(removeFrom, mc.mediaItemCount)
+        }
+    }
+
+    fun stopAndClearAll() {
+        stopPositionTicker()
+        pendingPlayRequest = null
+        originalContextTracks = emptyList()
+        controller?.let { mc ->
+            mc.stop()
+            mc.clearMediaItems()
+        }
+        _state.update { PlaybackState(audioSessionId = it.audioSessionId) }
     }
 
     fun skipNext() {
@@ -422,6 +431,15 @@ class PanaPlayerController(context: Context) {
         }
     }
 
+    fun updateTrackFavoriteFlag(trackId: String, isFavorite: Boolean) {
+        _state.update { s ->
+            s.copy(
+                currentTrack = s.currentTrack?.let { if (it.id == trackId) it.copy(isFavorite = isFavorite) else it },
+                queue = s.queue.map { if (it.id == trackId) it.copy(isFavorite = isFavorite) else it }
+            )
+        }
+    }
+
     private fun syncFromPlayer() {
         val mc = controller ?: return
         val idx = mc.currentMediaItemIndex
@@ -471,9 +489,11 @@ class PanaPlayerController(context: Context) {
     private fun buildMediaItemOrNull(t: Track): MediaItem? {
         val uri: Uri = when {
             hasLocalFile(t) -> Uri.fromFile(File(t.localFilePath!!))
-            !t.streamUrl.isNullOrBlank() -> Uri.parse(t.streamUrl)
+            !t.streamUrl.isNullOrBlank() -> Uri.parse(PanaApiClient.scrubUrlApiKey(t.streamUrl))
             else -> return null
         }
+
+        val cleanArtUrl = PanaApiClient.scrubUrlApiKey(t.coverUrl)
 
         return MediaItem.Builder()
             .setMediaId(t.id)
@@ -483,22 +503,10 @@ class PanaPlayerController(context: Context) {
                     .setTitle(t.title)
                     .setArtist(t.artist)
                     .setAlbumTitle(t.albumTitle)
-                    .setArtworkUri(t.coverUrl?.let { Uri.parse(it) })
+                    .setArtworkUri(cleanArtUrl?.let { Uri.parse(it) })
                     .build()
             )
             .build()
-    }
-
-    private fun toPlayerRepeatMode(mode: PanaRepeatMode): Int = when (mode) {
-        PanaRepeatMode.OFF -> Player.REPEAT_MODE_OFF
-        PanaRepeatMode.ALL -> Player.REPEAT_MODE_ALL
-        PanaRepeatMode.ONE -> Player.REPEAT_MODE_ONE
-    }
-
-    private fun fromPlayerRepeatMode(mode: Int): PanaRepeatMode = when (mode) {
-        Player.REPEAT_MODE_ALL -> PanaRepeatMode.ALL
-        Player.REPEAT_MODE_ONE -> PanaRepeatMode.ONE
-        else -> PanaRepeatMode.OFF
     }
 
     fun release() {

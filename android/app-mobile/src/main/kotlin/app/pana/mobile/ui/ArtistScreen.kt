@@ -3,6 +3,7 @@ package app.pana.mobile.ui
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,17 +22,26 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.QueuePlayNext
+import androidx.compose.material.icons.rounded.Radio
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -58,8 +68,11 @@ import app.pana.mobile.viewmodel.ArtistDetailUiState
 fun ArtistScreen(
     detail: ArtistDetailUiState,
     activeJobs: List<AcquisitionJob>,
+    panaConnectAvailable: Boolean,
     bottomPadding: Dp,
+    onBack: () -> Unit,
     onPlayAll: (List<Track>) -> Unit,
+    onStartRadio: (String, String) -> Unit,
     onPlayTrack: (Track) -> Unit,
     onPlayNext: (Track) -> Unit,
     onAddToQueue: (Track) -> Unit,
@@ -73,34 +86,54 @@ fun ArtistScreen(
     val initial = detail.artistName.firstOrNull()?.uppercaseChar()?.toString() ?: "A"
     val requestBadge = stringResource(R.string.badge_request)
     val requestAction = stringResource(R.string.action_request)
+    var bioExpanded by remember(detail.artistName) { mutableStateOf(false) }
+    val radioSeedId = detail.profile?.id ?: detail.localTracks.firstOrNull()?.id
 
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
             .background(colors.bg),
-        contentPadding = PaddingValues(top = 20.dp, bottom = bottomPadding)
+        contentPadding = PaddingValues(top = 10.dp, bottom = bottomPadding)
     ) {
         item {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 20.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
+                verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
+                IconButton(
+                    onClick = onBack,
+                    modifier = Modifier.offsetXCompact()
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                        contentDescription = stringResource(R.string.cd_back),
+                        tint = colors.text,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(16.dp)
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(64.dp)
-                            .clip(CircleShape)
-                            .background(colors.accentSoft)
-                            .border(1.dp, colors.accent.copy(alpha = 0.45f), CircleShape),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(initial, color = colors.accent, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+                    val imgUrl = detail.profile?.imageUrl
+                    if (!imgUrl.isNullOrBlank()) {
+                        PanaArtwork(coverUrl = imgUrl, size = 68.dp, cornerRadius = 34.dp)
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .size(68.dp)
+                                .clip(CircleShape)
+                                .background(colors.accentSoft)
+                                .border(1.dp, colors.accent.copy(alpha = 0.45f), CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(initial, color = colors.accent, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+                        }
                     }
+
                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(
                             text = detail.artistName,
@@ -110,7 +143,16 @@ fun ArtistScreen(
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
-                        if (detail.isLoadingRemote) {
+                        val genres = detail.profile?.genres.orEmpty()
+                        if (genres.isNotEmpty()) {
+                            Text(
+                                text = genres.take(3).joinToString(" • "),
+                                color = colors.muted,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        } else if (detail.isLoadingRemote) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -122,16 +164,55 @@ fun ArtistScreen(
                     }
                 }
 
+                val overview = detail.profile?.overview?.trim()
+                if (!overview.isNullOrBlank()) {
+                    Text(
+                        text = overview,
+                        color = colors.muted,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                        maxLines = if (bioExpanded) 12 else 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { bioExpanded = !bioExpanded }
+                    )
+                }
+
                 if (detail.localTracks.isNotEmpty()) {
-                    Button(
-                        onClick = { onPlayAll(detail.localTracks) },
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.accentFg),
-                        modifier = Modifier.fillMaxWidth()
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(stringResource(R.string.artist_play_all), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Button(
+                            onClick = { onPlayAll(detail.localTracks) },
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.accentFg),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(stringResource(R.string.artist_play_all), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                        if (!radioSeedId.isNullOrBlank()) {
+                            Surface(
+                                onClick = { onStartRadio(radioSeedId, detail.artistName) },
+                                shape = RoundedCornerShape(12.dp),
+                                color = colors.surface,
+                                border = BorderStroke(1.dp, colors.border),
+                                modifier = Modifier.size(40.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Radio,
+                                        contentDescription = stringResource(R.string.action_start_radio),
+                                        tint = colors.text,
+                                        modifier = Modifier.size(19.dp)
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -162,7 +243,7 @@ fun ArtistScreen(
             }
         }
 
-        if (detail.remoteAlbums.isNotEmpty()) {
+        if (panaConnectAvailable && detail.remoteAlbums.isNotEmpty()) {
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     PanaSectionHeader(stringResource(R.string.artist_more_albums), modifier = Modifier.padding(horizontal = 20.dp))
@@ -203,7 +284,7 @@ fun ArtistScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 20.dp, vertical = 10.dp),
+                            .padding(start = 20.dp, end = 12.dp, top = 10.dp, bottom = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
@@ -212,6 +293,14 @@ fun ArtistScreen(
                             Text(track.title, color = colors.text, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(track.albumTitle, color = colors.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
+                        IconButton(onClick = { onLongPressTrack(track) }, modifier = Modifier.size(34.dp)) {
+                            Icon(
+                                imageVector = Icons.Rounded.MoreVert,
+                                contentDescription = stringResource(R.string.cd_more_options),
+                                tint = colors.muted.copy(alpha = 0.55f),
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
                     }
                 }
                 HorizontalDivider(color = colors.border, thickness = 1.dp, modifier = Modifier.padding(horizontal = 20.dp))
@@ -219,7 +308,7 @@ fun ArtistScreen(
             item { Spacer(Modifier.height(16.dp)) }
         }
 
-        if (detail.remoteTracks.isNotEmpty()) {
+        if (panaConnectAvailable && detail.remoteTracks.isNotEmpty()) {
             item {
                 PanaSectionHeader(
                     stringResource(R.string.artist_songs_requestable),
@@ -263,3 +352,5 @@ fun ArtistScreen(
         }
     }
 }
+
+private fun Modifier.offsetXCompact(): Modifier = this.size(36.dp)

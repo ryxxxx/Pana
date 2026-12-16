@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
 using Microsoft.Extensions.Options;
+using Pana.Contracts;
 using Pana.Server.Configuration;
 using Pana.Server.Data;
 
@@ -103,11 +104,10 @@ public sealed class RateLimitedMusicBrainzClient
         });
     }
 
-    public async Task<CachedAlbumRecord?> FetchCanonicalAlbumAsync(
+    public async Task<IReadOnlyList<MusicBrainzEditionDto>> ListAlbumEditionsAsync(
         string? mbReleaseGroupId,
         string? artist,
         string? albumTitle,
-        MusicBrainzPriority priority = MusicBrainzPriority.Interactive,
         CancellationToken ct = default)
     {
         try
@@ -116,44 +116,131 @@ public sealed class RateLimitedMusicBrainzClient
             if (string.IsNullOrWhiteSpace(rgId))
             {
                 if (string.IsNullOrWhiteSpace(artist) || string.IsNullOrWhiteSpace(albumTitle))
+                    return [];
+                rgId = await SearchReleaseGroupIdAsync(artist, albumTitle, MusicBrainzPriority.Interactive, ct);
+                if (string.IsNullOrWhiteSpace(rgId)) return [];
+            }
+
+            var url = $"https://musicbrainz.org/ws/2/release?release-group={Uri.EscapeDataString(rgId)}&inc=media&fmt=json&limit=25";
+            using var doc = await ScheduleAsync(MusicBrainzPriority.Interactive, token => GetJsonAsync(url, token), ct);
+            if (doc is null || !doc.RootElement.TryGetProperty("releases", out var releases) || releases.ValueKind != JsonValueKind.Array)
+                return [];
+
+            var editions = new List<MusicBrainzEditionDto>();
+            foreach (var rel in releases.EnumerateArray())
+            {
+                var relId = rel.TryGetProperty("id", out var idEl) ? idEl.GetString() : null;
+                if (string.IsNullOrWhiteSpace(relId)) continue;
+
+                var title = rel.TryGetProperty("title", out var tEl) ? tEl.GetString() ?? albumTitle ?? "" : albumTitle ?? "";
+                var disambig = rel.TryGetProperty("disambiguation", out var disEl) ? disEl.GetString() : null;
+                var country = rel.TryGetProperty("country", out var cEl) ? cEl.GetString() : null;
+                var status = rel.TryGetProperty("status", out var stEl) ? stEl.GetString() : null;
+                int? year = null;
+                if (rel.TryGetProperty("date", out var dEl) && dEl.GetString() is { Length: >= 4 } ds && int.TryParse(ds[..4], out var y))
+                {
+                    year = y;
+                }
+
+                var trackCount = CountMediaTracks(rel);
+                if (trackCount == 0) continue;
+
+                var format = SummarizeMediaFormats(rel);
+                editions.Add(new MusicBrainzEditionDto(
+                    ReleaseId: relId,
+                    ReleaseGroupId: rgId,
+                    Title: title,
+                    Disambiguation: string.IsNullOrWhiteSpace(disambig) ? null : disambig,
+                    Country: string.IsNullOrWhiteSpace(country) ? null : country,
+                    ReleaseYear: year,
+                    FormatSummary: format,
+                    TrackCount: trackCount,
+                    IsOfficial: string.Equals(status, "Official", StringComparison.OrdinalIgnoreCase)
+                ));
+            }
+
+            return editions
+                .OrderByDescending(e => e.IsOfficial)
+                .ThenByDescending(e => e.FormatSummary.Contains("Digital", StringComparison.OrdinalIgnoreCase) || e.FormatSummary.Contains("CD", StringComparison.OrdinalIgnoreCase))
+                .ThenBy(e => e.ReleaseYear ?? 9999)
+                .ToList();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "MusicBrainz edition listing failed for {Artist} - {Album}", artist, albumTitle);
+            return [];
+        }
+    }
+
+    public async Task<CachedAlbumRecord?> FetchCanonicalAlbumAsync(
+        string? mbReleaseGroupId,
+        string? artist,
+        string? albumTitle,
+        MusicBrainzPriority priority = MusicBrainzPriority.Interactive,
+        CancellationToken ct = default,
+        string? preferredReleaseId = null)
+    {
+        try
+        {
+            var rgId = mbReleaseGroupId;
+            if (string.IsNullOrWhiteSpace(rgId) && string.IsNullOrWhiteSpace(preferredReleaseId))
+            {
+                if (string.IsNullOrWhiteSpace(artist) || string.IsNullOrWhiteSpace(albumTitle))
                     return null;
 
                 rgId = await SearchReleaseGroupIdAsync(artist, albumTitle, priority, ct);
                 if (string.IsNullOrWhiteSpace(rgId)) return null;
             }
 
-            // Pick the primary official Digital/CD release in the Release Group with full tracklist
-            var url = $"https://musicbrainz.org/ws/2/release?release-group={Uri.EscapeDataString(rgId)}&inc=recordings+artist-credits+isrcs&fmt=json&limit=20";
-            using var doc = await ScheduleAsync(priority, token => GetJsonAsync(url, token), ct);
-            if (doc is null || !doc.RootElement.TryGetProperty("releases", out var releases) || releases.GetArrayLength() == 0)
+            JsonElement bestRelease;
+            if (!string.IsNullOrWhiteSpace(preferredReleaseId))
             {
-                return null;
-            }
-
-            // Prefer official Digital Media > CD > Vinyl/Cassette, avoiding duplicate-disc combo packs
-            // (e.g. LP + Bonus CD) while keeping genuine multi-disc double albums intact.
-            JsonElement bestRelease = releases[0];
-            int bestScore = int.MinValue;
-            foreach (var rel in releases.EnumerateArray())
-            {
-                var status = rel.TryGetProperty("status", out var st) ? st.GetString() : null;
-                var trackCount = CountMediaTracks(rel);
-                if (trackCount == 0) continue;
-
-                var hasDuplicateDisc = HasDuplicateDisc(rel);
-                var formatScore = ScoreMediaFormat(rel);
-                var score = (status == "Official" ? 1000 : 0)
-                    + formatScore
-                    + (hasDuplicateDisc ? -800 : 200)
-                    + Math.Min(trackCount, 60);
-                if (score > bestScore)
+                var directUrl = $"https://musicbrainz.org/ws/2/release/{Uri.EscapeDataString(preferredReleaseId.Trim())}?inc=recordings+artist-credits+isrcs+release-groups&fmt=json";
+                using var directDoc = await ScheduleAsync(priority, token => GetJsonAsync(directUrl, token), ct);
+                if (directDoc is null) return null;
+                bestRelease = directDoc.RootElement.Clone();
+                if (string.IsNullOrWhiteSpace(rgId)
+                    && bestRelease.TryGetProperty("release-group", out var rgObj)
+                    && rgObj.TryGetProperty("id", out var rgObjId))
                 {
-                    bestScore = score;
-                    bestRelease = rel;
+                    rgId = rgObjId.GetString();
                 }
             }
+            else
+            {
+                // Pick the primary official Digital/CD release in the Release Group with full tracklist
+                var url = $"https://musicbrainz.org/ws/2/release?release-group={Uri.EscapeDataString(rgId!)}&inc=recordings+artist-credits+isrcs&fmt=json&limit=20";
+                using var doc = await ScheduleAsync(priority, token => GetJsonAsync(url, token), ct);
+                if (doc is null || !doc.RootElement.TryGetProperty("releases", out var releases) || releases.GetArrayLength() == 0)
+                {
+                    return null;
+                }
 
-            var releaseId = bestRelease.TryGetProperty("id", out var ridEl) ? ridEl.GetString() : null;
+                // Prefer official Digital Media > CD > Vinyl/Cassette, avoiding duplicate-disc combo packs
+                JsonElement candidate = releases[0];
+                int bestScore = int.MinValue;
+                foreach (var rel in releases.EnumerateArray())
+                {
+                    var status = rel.TryGetProperty("status", out var st) ? st.GetString() : null;
+                    var trackCount = CountMediaTracks(rel);
+                    if (trackCount == 0) continue;
+
+                    var hasDuplicateDisc = HasDuplicateDisc(rel);
+                    var formatScore = ScoreMediaFormat(rel);
+                    var score = (status == "Official" ? 1000 : 0)
+                        + formatScore
+                        + (hasDuplicateDisc ? -800 : 200)
+                        + Math.Min(trackCount, 60);
+                    if (score > bestScore)
+                    {
+                        bestScore = score;
+                        candidate = rel;
+                    }
+                }
+                bestRelease = candidate.Clone();
+            }
+
+            var releaseId = bestRelease.TryGetProperty("id", out var ridEl) ? ridEl.GetString() : preferredReleaseId;
             var resolvedTitle = bestRelease.TryGetProperty("title", out var tEl) ? tEl.GetString() ?? albumTitle ?? "" : albumTitle ?? "";
             var resolvedArtist = ExtractArtistCredit(bestRelease) ?? artist ?? "";
             int? year = null;
@@ -202,31 +289,34 @@ public sealed class RateLimitedMusicBrainzClient
 
             if (tracks.Count == 0) return null;
 
-            // If even the best release had a duplicate disc (e.g. LP + Bonus CD), keep only non-duplicate discs
-            var byDisc = tracks.GroupBy(t => t.DiscNumber).OrderBy(g => g.Key).ToList();
-            if (byDisc.Count > 1)
+            // Collapse duplicate combo discs only during automatic edition selection
+            if (string.IsNullOrWhiteSpace(preferredReleaseId))
             {
-                var disc1Keys = byDisc[0].Select(t => PanaDatabase.NormalizeKey(t.Title)).Where(k => k.Length > 0).ToHashSet();
-                tracks = byDisc
-                    .Where((g, idx) =>
-                    {
-                        if (idx == 0) return true;
-                        var list = g.ToList();
-                        var overlap = list.Count(t => disc1Keys.Contains(PanaDatabase.NormalizeKey(t.Title)));
-                        return list.Count == 0 || overlap * 2 < list.Count;
-                    })
-                    .SelectMany(g => g)
-                    .ToList();
+                var byDisc = tracks.GroupBy(t => t.DiscNumber).OrderBy(g => g.Key).ToList();
+                if (byDisc.Count > 1)
+                {
+                    var disc1Keys = byDisc[0].Select(t => PanaDatabase.NormalizeKey(t.Title)).Where(k => k.Length > 0).ToHashSet();
+                    tracks = byDisc
+                        .Where((g, idx) =>
+                        {
+                            if (idx == 0) return true;
+                            var list = g.ToList();
+                            var overlap = list.Count(t => disc1Keys.Contains(PanaDatabase.NormalizeKey(t.Title)));
+                            return list.Count == 0 || overlap * 2 < list.Count;
+                        })
+                        .SelectMany(g => g)
+                        .ToList();
+                }
             }
 
             return new CachedAlbumRecord(
-                CacheKey: PanaDatabase.BuildAlbumCacheKey(resolvedArtist, resolvedTitle),
+                CacheKey: PanaDatabase.BuildAlbumCacheKey(artist ?? resolvedArtist, albumTitle ?? resolvedTitle),
                 MusicBrainzReleaseGroupId: rgId,
                 MusicBrainzReleaseId: releaseId,
                 Title: resolvedTitle,
                 Artist: resolvedArtist,
                 ReleaseYear: year,
-                CoverUrl: $"https://coverartarchive.org/release-group/{rgId}/front-500",
+                CoverUrl: !string.IsNullOrWhiteSpace(rgId) ? $"https://coverartarchive.org/release-group/{rgId}/front-500" : null,
                 Tracks: tracks,
                 UpdatedAtUtc: DateTimeOffset.UtcNow
             );
@@ -260,6 +350,22 @@ public sealed class RateLimitedMusicBrainzClient
             return null;
         }
         return await JsonDocument.ParseAsync(await resp.Content.ReadAsStreamAsync(ct), cancellationToken: ct);
+    }
+
+    private static string SummarizeMediaFormats(JsonElement release)
+    {
+        if (!release.TryGetProperty("media", out var media) || media.ValueKind != JsonValueKind.Array)
+            return "Release";
+
+        var formats = new List<string>();
+        foreach (var m in media.EnumerateArray())
+        {
+            var fmt = m.TryGetProperty("format", out var fEl) ? fEl.GetString() : null;
+            if (!string.IsNullOrWhiteSpace(fmt)) formats.Add(fmt);
+        }
+
+        if (formats.Count == 0) return "Digital / CD";
+        return string.Join(" + ", formats.Distinct(StringComparer.OrdinalIgnoreCase).Take(2));
     }
 
     private static int ScoreMediaFormat(JsonElement release)

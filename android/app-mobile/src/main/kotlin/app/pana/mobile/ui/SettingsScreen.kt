@@ -20,6 +20,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.CloudDownload
+import androidx.compose.material.icons.rounded.Equalizer
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -41,6 +42,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.pana.core.model.OfflineAudioConfig
 import app.pana.core.model.OfflineDownloadMode
+import app.pana.core.model.ServerAudioSettings
 import app.pana.mobile.R
 import app.pana.mobile.ui.components.PanaTopHeader
 import app.pana.mobile.ui.theme.LocalPanaColors
@@ -50,12 +52,16 @@ import java.util.Locale
 @Composable
 fun SettingsScreen(
     state: PanaUiState,
+    onBack: () -> Unit,
     onToggleDynamicAccent: () -> Unit,
+    onToggleRequireHttps: (Boolean) -> Unit,
     onUpdateOfflineConfig: ((OfflineAudioConfig) -> OfflineAudioConfig) -> Unit,
+    onUpdateServerAudioSettings: ((ServerAudioSettings) -> ServerAudioSettings) -> Unit,
+    onOpenEqualizer: () -> Unit,
     onTriggerOfflineSyncNow: () -> Unit,
     onOpenActivitySheet: () -> Unit,
     onOpenManualImport: () -> Unit,
-    onSignOut: () -> Unit
+    onRequestSignOut: () -> Unit
 ) {
     val colors = LocalPanaColors.current
     val session = state.session
@@ -69,7 +75,10 @@ fun SettingsScreen(
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         item {
-            PanaTopHeader(stringResource(R.string.settings_title))
+            PanaTopHeader(
+                title = stringResource(R.string.settings_title),
+                onBack = onBack
+            )
         }
 
         // Account & Server Card
@@ -107,8 +116,26 @@ fun SettingsScreen(
 
                     HorizontalDivider(color = colors.border, thickness = 1.dp)
 
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text(stringResource(R.string.settings_require_https_title), color = colors.text, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                            Text(stringResource(R.string.settings_require_https_subtitle), color = colors.muted, fontSize = 12.sp)
+                        }
+                        Switch(
+                            checked = state.requireHttpsEverywhere,
+                            onCheckedChange = onToggleRequireHttps,
+                            colors = SwitchDefaults.colors(checkedThumbColor = colors.accentFg, checkedTrackColor = colors.accent)
+                        )
+                    }
+
+                    HorizontalDivider(color = colors.border, thickness = 1.dp)
+
                     OutlinedButton(
-                        onClick = onSignOut,
+                        onClick = onRequestSignOut,
                         shape = RoundedCornerShape(12.dp),
                         border = BorderStroke(1.dp, colors.border),
                         modifier = Modifier.fillMaxWidth()
@@ -119,7 +146,82 @@ fun SettingsScreen(
             }
         }
 
-        // Soulseek Activity & Manual Playlist Import
+        // Soulseek Activity & Manual Playlist Import (when Pana Connect is active)
+        if (session?.panaConnectAvailable == true) {
+            item {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = colors.surface,
+                    border = BorderStroke(1.dp, colors.border),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp)
+                ) {
+                    Column {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(onClick = onOpenActivitySheet)
+                                .padding(16.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    Icons.Rounded.CloudDownload,
+                                    contentDescription = null,
+                                    tint = if (state.activeJobs.isNotEmpty()) colors.accent else colors.muted,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Column {
+                                    Text(stringResource(R.string.settings_activity_title), color = colors.text, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                                    Text(
+                                        text = if (state.activeJobs.isNotEmpty()) {
+                                            stringResource(R.string.settings_activity_subtitle_active, state.activeJobs.size)
+                                        } else {
+                                            stringResource(R.string.settings_activity_subtitle_idle)
+                                        },
+                                        color = if (state.activeJobs.isNotEmpty()) colors.accent else colors.muted,
+                                        fontSize = 12.sp
+                                    )
+                                }
+                            }
+                            Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = colors.muted, modifier = Modifier.size(20.dp))
+                        }
+
+                        HorizontalDivider(color = colors.border, thickness = 1.dp, modifier = Modifier.padding(horizontal = 16.dp))
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(onClick = onOpenManualImport)
+                                .padding(16.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, contentDescription = null, tint = colors.muted, modifier = Modifier.size(20.dp))
+                                Column {
+                                    Text(stringResource(R.string.settings_import_url_title), color = colors.text, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                                    Text(stringResource(R.string.settings_import_url_subtitle), color = colors.muted, fontSize = 12.sp)
+                                }
+                            }
+                            Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = colors.muted, modifier = Modifier.size(20.dp))
+                        }
+                    }
+                }
+            }
+        }
+
+        // Appearance & Playback DSP
         item {
             Surface(
                 shape = RoundedCornerShape(14.dp),
@@ -133,36 +235,19 @@ fun SettingsScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable(onClick = onOpenActivitySheet)
                             .padding(16.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(
-                                Icons.Rounded.CloudDownload,
-                                contentDescription = null,
-                                tint = if (state.activeJobs.isNotEmpty()) colors.accent else colors.muted,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Column {
-                                Text(stringResource(R.string.settings_activity_title), color = colors.text, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                                Text(
-                                    text = if (state.activeJobs.isNotEmpty()) {
-                                        stringResource(R.string.settings_activity_subtitle_active, state.activeJobs.size)
-                                    } else {
-                                        stringResource(R.string.settings_activity_subtitle_idle)
-                                    },
-                                    color = if (state.activeJobs.isNotEmpty()) colors.accent else colors.muted,
-                                    fontSize = 12.sp
-                                )
-                            }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(stringResource(R.string.settings_album_accent_title), color = colors.text, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                            Text(stringResource(R.string.settings_album_accent_subtitle), color = colors.muted, fontSize = 12.sp)
                         }
-                        Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = colors.muted, modifier = Modifier.size(20.dp))
+                        Switch(
+                            checked = state.dynamicAlbumAccentEnabled,
+                            onCheckedChange = { onToggleDynamicAccent() },
+                            colors = SwitchDefaults.colors(checkedThumbColor = colors.accentFg, checkedTrackColor = colors.accent)
+                        )
                     }
 
                     HorizontalDivider(color = colors.border, thickness = 1.dp, modifier = Modifier.padding(horizontal = 16.dp))
@@ -170,7 +255,27 @@ fun SettingsScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable(onClick = onOpenManualImport)
+                            .padding(16.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(stringResource(R.string.settings_soft_transitions_title), color = colors.text, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                            Text(stringResource(R.string.settings_soft_transitions_subtitle), color = colors.muted, fontSize = 12.sp)
+                        }
+                        Switch(
+                            checked = state.offlineConfig.softTransitions,
+                            onCheckedChange = { enabled -> onUpdateOfflineConfig { it.copy(softTransitions = enabled) } },
+                            colors = SwitchDefaults.colors(checkedThumbColor = colors.accentFg, checkedTrackColor = colors.accent)
+                        )
+                    }
+
+                    HorizontalDivider(color = colors.border, thickness = 1.dp, modifier = Modifier.padding(horizontal = 16.dp))
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(onClick = onOpenEqualizer)
                             .padding(16.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
@@ -180,44 +285,14 @@ fun SettingsScreen(
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                             modifier = Modifier.weight(1f)
                         ) {
-                            Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, contentDescription = null, tint = colors.muted, modifier = Modifier.size(20.dp))
+                            Icon(Icons.Rounded.Equalizer, contentDescription = null, tint = colors.muted, modifier = Modifier.size(20.dp))
                             Column {
-                                Text(stringResource(R.string.settings_import_url_title), color = colors.text, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                                Text(stringResource(R.string.settings_import_url_subtitle), color = colors.muted, fontSize = 12.sp)
+                                Text(stringResource(R.string.settings_equalizer_title), color = colors.text, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                                Text(stringResource(R.string.settings_equalizer_subtitle), color = colors.muted, fontSize = 12.sp)
                             }
                         }
                         Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = colors.muted, modifier = Modifier.size(20.dp))
                     }
-                }
-            }
-        }
-
-        // Appearance
-        item {
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = colors.surface,
-                border = BorderStroke(1.dp, colors.border),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp)
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(stringResource(R.string.settings_album_accent_title), color = colors.text, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                        Text(stringResource(R.string.settings_album_accent_subtitle), color = colors.muted, fontSize = 12.sp)
-                    }
-                    Switch(
-                        checked = state.dynamicAlbumAccentEnabled,
-                        onCheckedChange = { onToggleDynamicAccent() },
-                        colors = SwitchDefaults.colors(checkedThumbColor = colors.accentFg, checkedTrackColor = colors.accent)
-                    )
                 }
             }
         }
@@ -423,6 +498,87 @@ fun SettingsScreen(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(stringResource(R.string.settings_sync_now), color = colors.text, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    }
+                }
+            }
+        }
+
+        // Admin-Only Server Ingestion Settings Card
+        if (session?.isAdmin == true && session.panaConnectAvailable) {
+            item {
+                val srv = state.serverAudioSettings
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = colors.surface,
+                    border = BorderStroke(1.dp, colors.border),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp)
+                ) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Column {
+                            Text(stringResource(R.string.settings_server_audio_title), color = colors.text, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                            Text(stringResource(R.string.settings_server_audio_subtitle), color = colors.muted, fontSize = 12.sp)
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            listOf("opus", "flac", "mp3", "aac").forEach { codec ->
+                                val selected = srv.targetCodec.equals(codec, ignoreCase = true)
+                                Surface(
+                                    onClick = { onUpdateServerAudioSettings { it.copy(targetCodec = codec) } },
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (selected) colors.accentSoft else colors.bg,
+                                    border = BorderStroke(1.dp, if (selected) colors.accent else colors.border),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Box(modifier = Modifier.padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
+                                        Text(
+                                            text = codec.uppercase(Locale.US),
+                                            color = if (selected) colors.accent else colors.muted,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (!srv.targetCodec.equals("flac", ignoreCase = true) && !srv.keepOriginalLossless) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                listOf(128, 160, 256, 320).forEach { kbps ->
+                                    val selected = srv.targetBitrateKbps == kbps
+                                    Surface(
+                                        onClick = { onUpdateServerAudioSettings { it.copy(targetBitrateKbps = kbps) } },
+                                        shape = CircleShape,
+                                        color = if (selected) colors.accentSoft else colors.bg,
+                                        border = BorderStroke(1.dp, if (selected) colors.accent else colors.border),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Box(modifier = Modifier.padding(vertical = 7.dp), contentAlignment = Alignment.Center) {
+                                            Text(
+                                                text = "$kbps",
+                                                color = if (selected) colors.accent else colors.muted,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Medium
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(stringResource(R.string.settings_server_keep_lossless), color = colors.text, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                            Switch(
+                                checked = srv.keepOriginalLossless,
+                                onCheckedChange = { keep -> onUpdateServerAudioSettings { it.copy(keepOriginalLossless = keep) } },
+                                colors = SwitchDefaults.colors(checkedThumbColor = colors.accentFg, checkedTrackColor = colors.accent)
+                            )
+                        }
                     }
                 }
             }

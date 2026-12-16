@@ -89,8 +89,14 @@ interface PanaDao {
     @Query("SELECT * FROM collections ORDER BY isPinned DESC, lastAccessedEpochMs DESC")
     suspend fun getAllCollections(): List<CollectionEntity>
 
+    @Query("SELECT * FROM collections WHERE id = :collectionId LIMIT 1")
+    suspend fun getCollectionById(collectionId: String): CollectionEntity?
+
     @Query("SELECT * FROM tracks")
     suspend fun getAllTracks(): List<TrackEntity>
+
+    @Query("SELECT * FROM tracks WHERE id = :trackId LIMIT 1")
+    suspend fun getTrackById(trackId: String): TrackEntity?
 
     @Query("SELECT * FROM tracks WHERE localFilePath IS NOT NULL")
     suspend fun getDownloadedTracks(): List<TrackEntity>
@@ -120,6 +126,15 @@ interface PanaDao {
     @Query("DELETE FROM collection_tracks WHERE collectionId = :collectionId")
     suspend fun clearCrossRefsForCollection(collectionId: String)
 
+    @Query("DELETE FROM collections WHERE id = :collectionId")
+    suspend fun deleteCollectionById(collectionId: String)
+
+    @Query("DELETE FROM tracks WHERE id = :trackId")
+    suspend fun deleteTrackById(trackId: String)
+
+    @Query("DELETE FROM collection_tracks WHERE trackId = :trackId")
+    suspend fun deleteCrossRefsForTrack(trackId: String)
+
     @Query("UPDATE tracks SET localFilePath = :localFilePath, estimatedSizeBytes = :sizeBytes WHERE id = :trackId")
     suspend fun updateTrackLocalFile(trackId: String, localFilePath: String, sizeBytes: Long)
 
@@ -135,8 +150,8 @@ interface PanaDao {
     @Query("UPDATE tracks SET isFavorite = :favorite WHERE id = :trackId")
     suspend fun setTrackFavorite(trackId: String, favorite: Boolean)
 
-    @Query("UPDATE collections SET title = :title, isPublic = :isPublic WHERE id = :collectionId")
-    suspend fun updateCollectionMeta(collectionId: String, title: String, isPublic: Boolean)
+    @Query("UPDATE collections SET title = :title, isPublic = :isPublic, coverUrl = COALESCE(:coverUrl, coverUrl) WHERE id = :collectionId")
+    suspend fun updateCollectionMeta(collectionId: String, title: String, isPublic: Boolean, coverUrl: String? = null)
 
     @Query("UPDATE collections SET isExplicitlyDownloaded = :downloaded WHERE id = :collectionId")
     suspend fun setCollectionExplicitlyDownloaded(collectionId: String, downloaded: Boolean)
@@ -157,6 +172,15 @@ interface PanaDao {
     suspend fun clearCrossRefs()
 }
 
+private fun scrubLegacyApiKey(url: String?): String? {
+    if (url.isNullOrBlank() || !url.contains("api_key=", ignoreCase = true)) return url
+    return url
+        .replace(Regex("([?&])api_key=[^&]*&?", RegexOption.IGNORE_CASE)) { m ->
+            if (m.value.endsWith("&")) m.groupValues[1] else ""
+        }
+        .trimEnd('?', '&')
+}
+
 fun TrackEntity.toDomain(): Track = Track(
     id = id,
     title = title,
@@ -166,8 +190,8 @@ fun TrackEntity.toDomain(): Track = Track(
     discNumber = discNumber,
     trackNumber = trackNumber,
     durationMs = durationMs,
-    coverUrl = coverUrl,
-    streamUrl = streamUrl,
+    coverUrl = scrubLegacyApiKey(coverUrl),
+    streamUrl = scrubLegacyApiKey(streamUrl),
     localFilePath = localFilePath,
     estimatedSizeBytes = estimatedSizeBytes,
     isAvailableOnJellyfin = isAvailableOnJellyfin,
@@ -185,8 +209,8 @@ fun Track.toEntity(existingLocalPath: String? = null): TrackEntity = TrackEntity
     discNumber = discNumber,
     trackNumber = trackNumber,
     durationMs = durationMs,
-    coverUrl = coverUrl,
-    streamUrl = streamUrl,
+    coverUrl = scrubLegacyApiKey(coverUrl),
+    streamUrl = scrubLegacyApiKey(streamUrl),
     estimatedSizeBytes = estimatedSizeBytes,
     isAvailableOnJellyfin = isAvailableOnJellyfin,
     isFavorite = isFavorite,
@@ -201,7 +225,7 @@ fun CollectionEntity.toDomain(tracks: List<Track> = emptyList()): MusicCollectio
     subtitle = subtitle,
     artist = artist,
     releaseYear = releaseYear,
-    coverUrl = coverUrl,
+    coverUrl = scrubLegacyApiKey(coverUrl),
     musicBrainzReleaseGroupId = musicBrainzReleaseGroupId,
     totalTrackCount = totalTrackCount,
     ownedTrackCount = ownedTrackCount,
@@ -221,7 +245,7 @@ fun MusicCollection.toEntity(): CollectionEntity = CollectionEntity(
     subtitle = subtitle,
     artist = artist,
     releaseYear = releaseYear,
-    coverUrl = coverUrl,
+    coverUrl = scrubLegacyApiKey(coverUrl),
     musicBrainzReleaseGroupId = musicBrainzReleaseGroupId,
     totalTrackCount = totalTrackCount,
     ownedTrackCount = ownedTrackCount,

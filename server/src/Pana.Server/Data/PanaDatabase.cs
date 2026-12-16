@@ -217,6 +217,107 @@ public sealed class PanaDatabase
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
+    public async Task<int> DeleteCachedAlbumAsync(
+        string? mbReleaseGroupId,
+        string? artist,
+        string? album,
+        CancellationToken ct = default)
+    {
+        await InitializeAsync(ct);
+        await using var conn = new SqliteConnection(_connectionString);
+        await conn.OpenAsync(ct);
+
+        await using var cmd = conn.CreateCommand();
+        if (!string.IsNullOrWhiteSpace(mbReleaseGroupId) && !string.IsNullOrWhiteSpace(artist) && !string.IsNullOrWhiteSpace(album))
+        {
+            cmd.CommandText = "DELETE FROM album_metadata_cache WHERE mb_release_group_id = $mbid OR cache_key = $key;";
+            cmd.Parameters.AddWithValue("$mbid", mbReleaseGroupId.Trim());
+            cmd.Parameters.AddWithValue("$key", BuildAlbumCacheKey(artist, album));
+        }
+        else if (!string.IsNullOrWhiteSpace(mbReleaseGroupId))
+        {
+            cmd.CommandText = "DELETE FROM album_metadata_cache WHERE mb_release_group_id = $mbid;";
+            cmd.Parameters.AddWithValue("$mbid", mbReleaseGroupId.Trim());
+        }
+        else if (!string.IsNullOrWhiteSpace(artist) && !string.IsNullOrWhiteSpace(album))
+        {
+            cmd.CommandText = "DELETE FROM album_metadata_cache WHERE cache_key = $key;";
+            cmd.Parameters.AddWithValue("$key", BuildAlbumCacheKey(artist, album));
+        }
+        else
+        {
+            return 0;
+        }
+        return await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    public async Task<bool> DeleteJobAsync(string jobId, CancellationToken ct = default)
+    {
+        await InitializeAsync(ct);
+        await using var conn = new SqliteConnection(_connectionString);
+        await conn.OpenAsync(ct);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "DELETE FROM acquisition_jobs WHERE job_id = $id;";
+        cmd.Parameters.AddWithValue("$id", jobId);
+        return await cmd.ExecuteNonQueryAsync(ct) > 0;
+    }
+
+    public Task<int> ClearFinishedJobsAsync(CancellationToken ct = default) =>
+        ClearFinishedJobsForUserAsync(userId: null, isAdmin: true, ct);
+
+    public async Task<int> ClearFinishedJobsForUserAsync(string? userId, bool isAdmin, CancellationToken ct = default)
+    {
+        await InitializeAsync(ct);
+        await using var conn = new SqliteConnection(_connectionString);
+        await conn.OpenAsync(ct);
+        await using var cmd = conn.CreateCommand();
+        if (isAdmin || string.IsNullOrWhiteSpace(userId))
+        {
+            cmd.CommandText = "DELETE FROM acquisition_jobs WHERE state IN ($completed, $failed);";
+        }
+        else
+        {
+            cmd.CommandText = "DELETE FROM acquisition_jobs WHERE state IN ($completed, $failed) AND requested_by_user_id = $uid;";
+            cmd.Parameters.AddWithValue("$uid", userId);
+        }
+        cmd.Parameters.AddWithValue("$completed", (int)AcquisitionState.Completed);
+        cmd.Parameters.AddWithValue("$failed", (int)AcquisitionState.Failed);
+        return await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    public async Task<IReadOnlyList<AcquisitionJobEntity>> ListUnfinishedJobsAsync(CancellationToken ct = default)
+    {
+        await InitializeAsync(ct);
+        await using var conn = new SqliteConnection(_connectionString);
+        await conn.OpenAsync(ct);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT * FROM acquisition_jobs WHERE state NOT IN ($completed, $failed) ORDER BY created_at_utc ASC;";
+        cmd.Parameters.AddWithValue("$completed", (int)AcquisitionState.Completed);
+        cmd.Parameters.AddWithValue("$failed", (int)AcquisitionState.Failed);
+        var list = new List<AcquisitionJobEntity>();
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            list.Add(ReadJob(reader));
+        }
+        return list;
+    }
+
+    public async Task<AcquisitionJobEntity?> FindActiveDuplicateJobAsync(
+        AcquisitionKind kind,
+        string displayTitle,
+        string displayArtist,
+        CancellationToken ct = default)
+    {
+        var unfinished = await ListUnfinishedJobsAsync(ct);
+        var normTitle = NormalizeKey(displayTitle);
+        var normArtist = NormalizeKey(displayArtist);
+        return unfinished.FirstOrDefault(j =>
+            j.Kind == kind
+            && NormalizeKey(j.DisplayTitle) == normTitle
+            && (string.IsNullOrEmpty(normArtist) || NormalizeKey(j.DisplayArtist) == normArtist));
+    }
+
     public async Task<int> GetCachedAlbumCountAsync(CancellationToken ct = default)
     {
         await InitializeAsync(ct);

@@ -74,6 +74,18 @@ public sealed record AlbumTrackSlotDto(
     string? ActiveJobId
 );
 
+public sealed record MusicBrainzEditionDto(
+    string ReleaseId,
+    string ReleaseGroupId,
+    string Title,
+    string? Disambiguation,
+    string? Country,
+    int? ReleaseYear,
+    string FormatSummary,
+    int TrackCount,
+    bool IsOfficial
+);
+
 public enum AcquisitionKind
 {
     SingleTrack = 0,
@@ -102,7 +114,9 @@ public sealed record AcquireTrackRequest(
     string? MusicBrainzRecordingId,
     string? MusicBrainzReleaseGroupId,
     string? Isrc,
-    string? RequestedByUserId = null
+    string? RequestedByUserId = null,
+    int? ReleaseYear = null,
+    string? TargetJellyfinPlaylistId = null
 );
 
 public sealed record AcquireAlbumRequest(
@@ -111,6 +125,47 @@ public sealed record AcquireAlbumRequest(
     string? MusicBrainzReleaseGroupId,
     string? JellyfinAlbumId,
     IReadOnlyList<AcquireTrackRequest>? SpecificMissingTracks = null,
+    string? RequestedByUserId = null,
+    int? ReleaseYear = null
+);
+
+public sealed record SlskdCandidateFileDto(
+    string Username,
+    string Filename,
+    long SizeBytes,
+    int? BitRate,
+    int? LengthSeconds,
+    int Score,
+    bool HasFreeSlot = false,
+    long UploadSpeed = 0
+);
+
+public sealed record SlskdFolderCandidateDto(
+    string Username,
+    string Directory,
+    int FileCount,
+    string FormatSummary,
+    int FolderScore,
+    bool HasFreeSlot,
+    IReadOnlyList<SlskdCandidateFileDto> Files
+);
+
+public sealed record SlskdCandidateSearchResponse(
+    string Query,
+    IReadOnlyList<SlskdCandidateFileDto> TrackCandidates,
+    IReadOnlyList<SlskdFolderCandidateDto> AlbumFolders
+);
+
+public sealed record AcquireManualCandidateRequest(
+    AcquisitionKind Kind,
+    string Title,
+    string Artist,
+    string? AlbumTitle,
+    IReadOnlyList<SlskdCandidateFileDto> Files,
+    string? MusicBrainzReleaseGroupId = null,
+    string? MusicBrainzRecordingId = null,
+    int? ReleaseYear = null,
+    string? Isrc = null,
     string? RequestedByUserId = null
 );
 
@@ -128,9 +183,12 @@ public sealed record AcquisitionJobDto(
 );
 
 public sealed record PlaylistImportRequest(
-    string Url,
+    string? Url,
     bool QueueMissingViaSoulseek = false,
-    string? CustomName = null
+    string? CustomName = null,
+    bool PreviewOnly = false,
+    bool SyncToJellyfin = true,
+    string? RawM3uContent = null
 );
 
 public sealed record ImportedPlaylistTrackDto(
@@ -154,7 +212,19 @@ public sealed record PlaylistImportResponse(
     int TotalTracks,
     int MatchedOnJellyfinCount,
     int MissingCount,
-    IReadOnlyList<ImportedPlaylistTrackDto> Tracks
+    IReadOnlyList<ImportedPlaylistTrackDto> Tracks,
+    string? JellyfinPlaylistId = null
+);
+
+public sealed record LyricLineDto(
+    long? StartMs,
+    string Text
+);
+
+public sealed record LyricsResponseDto(
+    string Source,
+    bool IsSynced,
+    IReadOnlyList<LyricLineDto> Lines
 );
 
 public sealed record PanaAudioSettingsDto(

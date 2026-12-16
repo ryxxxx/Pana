@@ -29,7 +29,8 @@ public sealed class PartialAlbumService
         string? mbReleaseGroupId,
         string? artist,
         string? albumTitle,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? preferredReleaseId = null)
     {
         var ownedTracks = !string.IsNullOrWhiteSpace(jellyfinAlbumId)
             ? await _jellyfin.GetAlbumTracksAsync(jellyfinAlbumId, ct)
@@ -43,11 +44,14 @@ public sealed class PartialAlbumService
             mbReleaseGroupId ??= ownedTracks.Select(t => t.MusicBrainzReleaseGroupId).FirstOrDefault(id => !string.IsNullOrWhiteSpace(id));
         }
 
-        // 1. Check persistent SQLite cache first (0 network calls, <2ms)
-        var cached = await _db.GetCachedAlbumAsync(mbReleaseGroupId, artist, albumTitle, ct);
+        // 1. Check persistent SQLite cache first unless an explicit edition override was requested
+        var forceEditionRefresh = !string.IsNullOrWhiteSpace(preferredReleaseId);
+        var cached = forceEditionRefresh
+            ? null
+            : await _db.GetCachedAlbumAsync(mbReleaseGroupId, artist, albumTitle, ct);
         var fromCache = cached is not null;
 
-        // 2. Cache miss -> fetch via Interactive priority lane on MusicBrainz (1 req / 1.1s)
+        // 2. Cache miss or explicit edition change -> fetch via Interactive priority lane on MusicBrainz (1 req / 1.1s)
         if (cached is null)
         {
             cached = await _musicBrainz.FetchCanonicalAlbumAsync(
@@ -55,7 +59,8 @@ public sealed class PartialAlbumService
                 artist,
                 albumTitle,
                 MusicBrainzPriority.Interactive,
-                ct);
+                ct,
+                preferredReleaseId);
 
             if (cached is not null)
             {
@@ -63,7 +68,7 @@ public sealed class PartialAlbumService
             }
         }
 
-        var jobs = await _db.ListJobsAsync(100, ct);
+        var jobs = await _db.ListUnfinishedJobsAsync(ct);
 
         if (cached is not null)
         {

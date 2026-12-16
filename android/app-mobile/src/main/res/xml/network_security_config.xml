@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config xmlns:tools="http://schemas.android.com/tools">
+    <!--
+      Release trust policy:
+      - Trusts system CA store only (blocks user-installed rogue MITM certificates in release builds).
+      - Note: Android XML <domain> entries do not support RFC1918/Tailscale CIDR ranges (192.168.0.0/16,
+        10.0.0.0/8, 100.64.0.0/10), so non-LAN cleartext blocking and "Require HTTPS Everywhere"
+        are strictly enforced on every request and redirect hop by PanaApiClient's transport policy
+        across OkHttp, Coil, WorkManager, and Media3 ExoPlayer.
+    -->
+    <base-config cleartextTrafficPermitted="true" tools:ignore="InsecureBaseConfiguration">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+
+    <!-- Hard-block cleartext at the OS socket layer for all external metadata, artwork & playlist providers -->
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">musicbrainz.org</domain>
+        <domain includeSubdomains="true">coverartarchive.org</domain>
+        <domain includeSubdomains="true">archive.org</domain>
+        <domain includeSubdomains="true">lrclib.net</domain>
+        <domain includeSubdomains="true">spotify.com</domain>
+        <domain includeSubdomains="true">scdn.co</domain>
+        <domain includeSubdomains="true">apple.com</domain>
+        <domain includeSubdomains="true">mzstatic.com</domain>
+        <domain includeSubdomains="true">deezer.com</domain>
+        <domain includeSubdomains="true">dzcdn.net</domain>
+        <domain includeSubdomains="true">tidal.com</domain>
+        <domain includeSubdomains="true">youtube.com</domain>
+        <domain includeSubdomains="true">ytimg.com</domain>
+        <domain includeSubdomains="true">googleusercontent.com</domain>
+    </domain-config>
+
+    <!-- Permit user CAs in debug builds only for local self-signed reverse-proxy testing -->
+    <debug-overrides>
+        <trust-anchors>
+            <certificates src="system" />
+            <certificates src="user" />
+        </trust-anchors>
+    </debug-overrides>
+</network-security-config>

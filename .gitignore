@@ -12,9 +12,11 @@ obj/
 *.suo
 TestResults/
 server/data/
+server/dist/
 
 # Android / Gradle
 android/.gradle/
+android/.kotlin/
 android/build/
 android/*/build/
 android/*/*/build/

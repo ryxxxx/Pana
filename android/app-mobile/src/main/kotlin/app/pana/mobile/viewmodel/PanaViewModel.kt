@@ -12,7 +12,10 @@ import app.pana.core.database.PanaDatabase
 import app.pana.core.database.toDomain
 import app.pana.core.database.toEntity
 import app.pana.core.model.AcquisitionJob
+import app.pana.core.model.AcquisitionKind
 import app.pana.core.model.AcquisitionState
+import app.pana.core.model.AlbumEdition
+import app.pana.core.model.ArtistProfile
 import app.pana.core.model.CollectionKind
 import app.pana.core.model.ImportedPlaylistPreview
 import app.pana.core.model.JellyfinSession
@@ -20,7 +23,12 @@ import app.pana.core.model.MusicCollection
 import app.pana.core.model.OfflineAudioConfig
 import app.pana.core.model.OfflineDownloadMode
 import app.pana.core.model.SMART_FAVOURITES_PLAYLIST_ID
+import app.pana.core.model.ServerAudioSettings
+import app.pana.core.model.SlskdCandidateFile
+import app.pana.core.model.SlskdCandidateResults
+import app.pana.core.model.SlskdFolderCandidate
 import app.pana.core.model.Track
+import app.pana.core.model.TrackLyrics
 import app.pana.core.network.PanaApiClient
 import app.pana.core.network.QuickConnectChallenge
 import app.pana.core.network.ServerProbeResult
@@ -29,8 +37,8 @@ import app.pana.core.offline.AtomicOfflinePlanner
 import app.pana.core.offline.OfflineCollectionUnit
 import app.pana.core.offline.OfflineTrackSize
 import app.pana.core.playback.PanaPlayerController
-import app.pana.core.playback.PanaRepeatMode
 import app.pana.core.playback.PlaybackState
+import app.pana.core.playback.SecureSessionStore
 import app.pana.mobile.R
 import app.pana.mobile.offline.PanaOfflineSyncWorker
 import app.pana.mobile.ui.theme.AlbumAccentExtractor
@@ -57,6 +65,21 @@ enum class PanaTab {
     LIBRARY
 }
 
+enum class LibrarySortMode {
+    RECENT,
+    TITLE,
+    ARTIST,
+    YEAR
+}
+
+enum class SleepTimerMode {
+    OFF,
+    MIN_15,
+    MIN_30,
+    MIN_60,
+    END_OF_TRACK
+}
+
 sealed interface PanaRoute {
     data class Tab(val tab: PanaTab) : PanaRoute
     data class CollectionDetail(val collectionId: String) : PanaRoute
@@ -66,6 +89,7 @@ sealed interface PanaRoute {
 
 data class ArtistDetailUiState(
     val artistName: String,
+    val profile: ArtistProfile? = null,
     val ownedAlbums: List<MusicCollection> = emptyList(),
     val remoteAlbums: List<MusicCollection> = emptyList(),
     val localTracks: List<Track> = emptyList(),
@@ -73,13 +97,36 @@ data class ArtistDetailUiState(
     val isLoadingRemote: Boolean = false
 )
 
+data class ServerDeleteTarget(
+    val id: String,
+    val title: String,
+    val isCollection: Boolean
+)
+
+data class EditionPickerContext(
+    val album: MusicCollection,
+    val isLoading: Boolean = true,
+    val editions: List<AlbumEdition> = emptyList()
+)
+
+data class CandidatePickerContext(
+    val isAlbum: Boolean,
+    val title: String,
+    val artist: String,
+    val albumTitle: String?,
+    val mbReleaseGroupId: String? = null,
+    val mbRecordingId: String? = null,
+    val releaseYear: Int? = null,
+    val isLoading: Boolean = true,
+    val results: SlskdCandidateResults? = null
+)
+
 @Serializable
 private data class PlaybackSnapshot(
     val queue: List<Track>,
     val currentIndex: Int,
     val positionMs: Long,
-    val shuffleEnabled: Boolean,
-    val repeatModeName: String
+    val shuffleEnabled: Boolean
 )
 
 enum class OnboardingStep {
@@ -116,10 +163,19 @@ data class PanaUiState(
     val isLoadingRemoteAlbum: Boolean = false,
     val artistDetail: ArtistDetailUiState? = null,
     val isLoadingLibrary: Boolean = false,
+    val isRefreshingLibrary: Boolean = false,
+    val librarySortMode: LibrarySortMode = LibrarySortMode.RECENT,
     val playback: PlaybackState = PlaybackState(),
+    val currentLyrics: TrackLyrics? = null,
+    val isLoadingLyrics: Boolean = false,
+    val sleepTimerMode: SleepTimerMode = SleepTimerMode.OFF,
+    val sleepTimerRemainingSec: Int = 0,
+    val showSleepTimerSheet: Boolean = false,
     val dynamicAlbumAccentEnabled: Boolean = true,
+    val requireHttpsEverywhere: Boolean = false,
     val currentAccent: Color = DefaultPanaFallbackAccent,
     val offlineConfig: OfflineAudioConfig = OfflineAudioConfig(),
+    val serverAudioSettings: ServerAudioSettings = ServerAudioSettings(),
     val offlinePlan: AtomicOfflinePlan? = null,
     val isOfflineSyncRunning: Boolean = false,
     val offlineSyncCompleted: Int = 0,
@@ -140,8 +196,13 @@ data class PanaUiState(
     val hideUnavailableTracks: Boolean = false,
     val incomingShareUrl: String? = null,
     val importedPreview: ImportedPlaylistPreview? = null,
+    val isImportingPlaylist: Boolean = false,
+    val editionPicker: EditionPickerContext? = null,
+    val candidatePicker: CandidatePickerContext? = null,
     val trackPendingPlaylistAdd: Track? = null,
     val playlistPendingEdit: MusicCollection? = null,
+    val pendingServerDelete: ServerDeleteTarget? = null,
+    val showSignOutConfirm: Boolean = false,
     val snackbarMessage: String? = null
 ) {
     val currentRoute: PanaRoute
@@ -169,7 +230,9 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
     private val prefs = appContext.getSharedPreferences("pana_prefs", Context.MODE_PRIVATE)
     private val json = Json { ignoreUnknownKeys = true }
     private val dao = PanaDatabase.getInstance(appContext).panaDao()
-    private val api = PanaApiClient()
+    private val api = PanaApiClient(
+        requireHttpsEverywhereProvider = { SecureSessionStore.isHttpsRequiredEverywhere(appContext) }
+    )
     private val player = PanaPlayerController(appContext)
 
     private var probeJob: Job? = null
@@ -177,6 +240,10 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
     private var searchJob: Job? = null
     private var acquisitionPollJob: Job? = null
     private var offlineScheduleJob: Job? = null
+    private var lyricsFetchJob: Job? = null
+    private var sleepTimerJob: Job? = null
+    private var loadedLyricsTrackId: String? = null
+    private var sleepEndTrackId: String? = null
     private var lastReportedTrackId: String? = null
     private var lastReportedIsPlaying: Boolean? = null
     private var lastReportedProgressEpochMs: Long = 0L
@@ -189,6 +256,9 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
 
     private var pinnedCollectionIds: Set<String> =
         prefs.getStringSet("pinned_collection_ids", emptySet()).orEmpty().toSet()
+
+    private var explicitDownloadIds: Set<String> =
+        prefs.getStringSet("explicit_download_ids", emptySet()).orEmpty().toSet()
 
     private val _uiState = MutableStateFlow(PanaUiState())
     val uiState: StateFlow<PanaUiState> = _uiState.asStateFlow()
@@ -205,7 +275,6 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        // Live WorkManager offline sync observation
         viewModelScope.launch {
             PanaOfflineSyncWorker.observeWorkInfos(appContext).collect { infos ->
                 val activeInfo = infos.firstOrNull()
@@ -238,6 +307,7 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch {
             player.state.collect { playbackState ->
+                val prevTrackId = _uiState.value.playback.currentTrack?.id
                 _uiState.update { state ->
                     val fallbackAccent = if (!state.dynamicAlbumAccentEnabled || playbackState.currentTrack == null) {
                         DefaultPanaFallbackAccent
@@ -246,6 +316,26 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     state.copy(playback = playbackState, currentAccent = fallbackAccent)
                 }
+
+                val curTrack = playbackState.currentTrack
+                if (curTrack != null && curTrack.id != loadedLyricsTrackId) {
+                    loadLyricsForTrack(curTrack)
+                } else if (curTrack == null) {
+                    loadedLyricsTrackId = null
+                    _uiState.update { it.copy(currentLyrics = null, isLoadingLyrics = false) }
+                }
+
+                // End-of-track sleep timer check
+                if (_uiState.value.sleepTimerMode == SleepTimerMode.END_OF_TRACK &&
+                    !sleepEndTrackId.isNullOrBlank() &&
+                    prevTrackId == sleepEndTrackId &&
+                    curTrack?.id != sleepEndTrackId
+                ) {
+                    player.pause()
+                    sleepEndTrackId = null
+                    _uiState.update { it.copy(sleepTimerMode = SleepTimerMode.OFF, sleepTimerRemainingSec = 0) }
+                }
+
                 handlePlaybackPersistenceAndReporting(playbackState)
             }
         }
@@ -254,7 +344,7 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
     private fun str(resId: Int, vararg args: Any): String = appContext.getString(resId, *args)
 
     // -------------------------------------------------------------------------
-    // Onboarding Step 1: Live Server URL Validation (Jellyfin + Pana Connect)
+    // Onboarding Step 1 & Step 2
     // -------------------------------------------------------------------------
 
     fun onServerUrlChanged(rawUrl: String) {
@@ -342,10 +432,6 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
     }
-
-    // -------------------------------------------------------------------------
-    // Onboarding Step 2: Quick Connect (Primary) or Username + Password
-    // -------------------------------------------------------------------------
 
     fun switchAuthMethod(method: AuthMethod) {
         quickConnectPollJob?.cancel()
@@ -468,19 +554,51 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun signOut() {
+    fun requestSignOut() {
+        _uiState.update { it.copy(showSignOutConfirm = true) }
+    }
+
+    fun dismissSignOut() {
+        _uiState.update { it.copy(showSignOutConfirm = false) }
+    }
+
+    fun confirmSignOut() {
         quickConnectPollJob?.cancel()
         acquisitionPollJob?.cancel()
+        sleepTimerJob?.cancel()
+        lyricsFetchJob?.cancel()
+        player.stopAndClearAll()
         persistSession(null)
+
+        pinnedCollectionIds = emptySet()
+        explicitDownloadIds = emptySet()
+        prefs.edit()
+            .remove("playback_snapshot")
+            .remove("recent_searches")
+            .remove("pinned_collection_ids")
+            .remove("explicit_download_ids")
+            .apply()
+
         val lastUrl = _uiState.value.session?.serverUrl.orEmpty()
+        val keptDynamicAccent = _uiState.value.dynamicAlbumAccentEnabled
+        val keptRequireHttps = _uiState.value.requireHttpsEverywhere
+        val keptOfflineCfg = _uiState.value.offlineConfig
+
         viewModelScope.launch(Dispatchers.IO) {
             dao.clearCrossRefs()
             dao.clearTracks()
             dao.clearCollections()
+            val offlineDir = File(appContext.filesDir, "offline_audio")
+            if (offlineDir.exists()) {
+                offlineDir.listFiles()?.forEach { runCatching { it.delete() } }
+            }
         }
+
         _uiState.value = PanaUiState(
             onboarding = OnboardingUiState(serverUrlInput = lastUrl),
-            offlineConfig = _uiState.value.offlineConfig
+            offlineConfig = keptOfflineCfg,
+            dynamicAlbumAccentEnabled = keptDynamicAccent,
+            requireHttpsEverywhere = keptRequireHttps
         )
         if (lastUrl.isNotBlank()) {
             onServerUrlChanged(lastUrl)
@@ -503,7 +621,7 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // -------------------------------------------------------------------------
-    // Navigation Back Stack
+    // Navigation & Sorting
     // -------------------------------------------------------------------------
 
     fun selectTab(tab: PanaTab) {
@@ -515,9 +633,34 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun cycleLibrarySortMode() {
+        val next = when (_uiState.value.librarySortMode) {
+            LibrarySortMode.RECENT -> LibrarySortMode.TITLE
+            LibrarySortMode.TITLE -> LibrarySortMode.ARTIST
+            LibrarySortMode.ARTIST -> LibrarySortMode.YEAR
+            LibrarySortMode.YEAR -> LibrarySortMode.RECENT
+        }
+        prefs.edit().putString("library_sort_mode", next.name).apply()
+        _uiState.update { it.copy(librarySortMode = next) }
+    }
+
+    fun refreshLibraryNow() {
+        val session = _uiState.value.session ?: return
+        _uiState.update { it.copy(isRefreshingLibrary = true) }
+        refreshRemoteLibrary(session)
+    }
+
     fun openSettings(open: Boolean) {
         if (open) {
-            viewModelScope.launch { refreshOfflineStorageStats() }
+            viewModelScope.launch {
+                refreshOfflineStorageStats()
+                val session = _uiState.value.session
+                if (session?.isAdmin == true && session.panaConnectAvailable) {
+                    api.fetchServerAudioSettings(session).onSuccess { audio ->
+                        _uiState.update { it.copy(serverAudioSettings = audio) }
+                    }
+                }
+            }
             _uiState.update { s ->
                 if (s.currentRoute == PanaRoute.Settings) s
                 else s.copy(backStack = s.backStack + PanaRoute.Settings)
@@ -538,7 +681,6 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
             ?: state.artistDetail?.remoteAlbums?.firstOrNull { it.id == collectionId }
             ?: fallbackCollection
 
-        // If this is a remote-only album (not owned on Jellyfin), route through previewRemoteAlbum
         if (resolvedCol != null && (resolvedCol.id.startsWith("ext_") || resolvedCol.ownedTrackCount == 0)) {
             openRemoteAlbum(resolvedCol)
             return
@@ -563,7 +705,6 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
         if (resolvedCol != null) {
             hydrateCollectionDetails(session, resolvedCol)
         } else {
-            // Direct single-item Jellyfin lookup fallback (guaranteed even if library hasn't loaded this album yet)
             viewModelScope.launch {
                 api.fetchSingleCollection(session, collectionId)
                     .onSuccess { fetched ->
@@ -597,6 +738,10 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val session = _uiState.value.session ?: return
+        if (!session.panaConnectAvailable) {
+            _uiState.update { it.copy(isLoadingRemoteAlbum = false) }
+            return
+        }
         viewModelScope.launch {
             api.fetchPartialAlbum(session, album)
                 .onSuccess { resolved ->
@@ -614,18 +759,26 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun openArtist(artistName: String) {
-        val clean = artistName.trim()
+    fun openArtist(rawArtistName: String) {
+        // Support multi-artist display strings by resolving the primary artist cleanly if needed
+        val clean = rawArtistName.split(", ").firstOrNull()?.trim().takeUnless { it.isNullOrBlank() } ?: rawArtistName.trim()
         if (clean.isBlank()) return
         val target = PanaRoute.ArtistDetail(clean)
 
+        fun matchesArtist(artistField: String?, artistsList: List<String> = emptyList()): Boolean {
+            if (artistsList.any { it.equals(clean, ignoreCase = true) }) return true
+            if (artistField.isNullOrBlank()) return false
+            return PanaApiClient.splitArtistsList(artistField).any { it.equals(clean, ignoreCase = true) } ||
+                artistField.equals(clean, ignoreCase = true)
+        }
+
         val currentCols = _uiState.value.collections
         val ownedAlbums = currentCols.filter {
-            it.kind == CollectionKind.ALBUM && it.artist.equals(clean, ignoreCase = true)
+            it.kind == CollectionKind.ALBUM && matchesArtist(it.artist)
         }
         val localTracks = currentCols
             .flatMap { it.tracks }
-            .filter { it.isAvailableOnJellyfin && it.artist.equals(clean, ignoreCase = true) }
+            .filter { it.isAvailableOnJellyfin && matchesArtist(it.artist, it.allArtists) }
             .distinctBy { it.id }
 
         _uiState.update { s ->
@@ -643,8 +796,8 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val roomTracks = withContext(Dispatchers.IO) {
                 dao.getAllTracks()
-                    .filter { it.isAvailableOnJellyfin && it.artist.equals(clean, ignoreCase = true) }
                     .map { it.toDomain() }
+                    .filter { it.isAvailableOnJellyfin && matchesArtist(it.artist, it.allArtists) }
             }
             val mergedLocal = (localTracks + roomTracks).distinctBy { it.id }
             _uiState.update { s ->
@@ -655,6 +808,17 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             val session = _uiState.value.session
+            if (session != null) {
+                api.fetchArtistProfile(session, clean).onSuccess { profile ->
+                    _uiState.update { s ->
+                        val cur = s.artistDetail
+                        if (cur?.artistName.equals(clean, ignoreCase = true)) {
+                            s.copy(artistDetail = cur?.copy(profile = profile))
+                        } else s
+                    }
+                }
+            }
+
             if (session == null || !session.panaConnectAvailable) {
                 _uiState.update { s ->
                     val cur = s.artistDetail
@@ -669,11 +833,11 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
                 .onSuccess { res ->
                     val ownedTitles = ownedAlbums.map { it.title.lowercase() }.toSet()
                     val remoteAlbums = res.albums.filter {
-                        (it.artist.isNullOrBlank() || it.artist.equals(clean, ignoreCase = true)) &&
+                        (it.artist.isNullOrBlank() || matchesArtist(it.artist)) &&
                             it.title.lowercase() !in ownedTitles
                     }
-                    val allLocal = (mergedLocal + res.localTracks.filter { it.artist.equals(clean, ignoreCase = true) }).distinctBy { it.id }
-                    val remoteTracks = res.remoteTracks.filter { it.artist.equals(clean, ignoreCase = true) }
+                    val allLocal = (mergedLocal + res.localTracks.filter { matchesArtist(it.artist, it.allArtists) }).distinctBy { it.id }
+                    val remoteTracks = res.remoteTracks.filter { matchesArtist(it.artist, it.allArtists) }
                     _uiState.update { s ->
                         val cur = s.artistDetail
                         if (cur?.artistName.equals(clean, ignoreCase = true)) {
@@ -703,6 +867,7 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(showActivitySheet = open) }
         if (open) {
             val session = _uiState.value.session ?: return
+            if (!session.panaConnectAvailable) return
             viewModelScope.launch {
                 api.fetchAcquisitionJobs(session).onSuccess { jobs ->
                     val active = jobs.filter { it.state != AcquisitionState.COMPLETED && it.state != AcquisitionState.FAILED }
@@ -713,14 +878,41 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun retryFailedJob(job: AcquisitionJob) {
-        val track = Track(
-            id = "retry_${job.jobId}",
-            title = job.displayTitle,
-            artist = job.displayArtist,
-            albumTitle = "",
-            isAvailableOnJellyfin = false
-        )
-        requestMissingTrack(track)
+        val session = _uiState.value.session ?: return
+        viewModelScope.launch {
+            api.retryAcquisitionJob(session, job.jobId)
+                .onSuccess {
+                    showMessage(str(R.string.msg_track_queued, job.displayTitle))
+                    refreshAcquisitionJobs()
+                    ensureAcquisitionPollerRunning()
+                }
+                .onFailure {
+                    // Fallback if legacy job entry was pruned
+                    if (job.kind == AcquisitionKind.FULL_ALBUM || job.kind == AcquisitionKind.MISSING_ALBUM_TRACKS) {
+                        requestFullAlbum(
+                            MusicCollection(
+                                id = "ext_retry_${job.jobId}",
+                                kind = CollectionKind.ALBUM,
+                                title = job.displayTitle,
+                                subtitle = job.displayArtist,
+                                artist = job.displayArtist,
+                                totalTrackCount = 0,
+                                ownedTrackCount = 0
+                            )
+                        )
+                    } else {
+                        requestMissingTrack(
+                            Track(
+                                id = "retry_${job.jobId}",
+                                title = job.displayTitle,
+                                artist = job.displayArtist,
+                                albumTitle = "",
+                                isAvailableOnJellyfin = false
+                            )
+                        )
+                    }
+                }
+        }
     }
 
     fun navigateBack(): Boolean {
@@ -731,7 +923,7 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // -------------------------------------------------------------------------
-    // Playback & Queue
+    // Playback, Queue, Instant Radio, Lyrics & Sleep Timer
     // -------------------------------------------------------------------------
 
     fun playCollection(collection: MusicCollection, startTrackId: String? = null) {
@@ -801,6 +993,11 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
         showMessage(str(R.string.msg_removed_from_queue))
     }
 
+    fun clearUpcomingQueue() {
+        player.clearUpcomingQueue()
+        showMessage(str(R.string.msg_queue_cleared))
+    }
+
     fun enqueueCollection(collection: MusicCollection) {
         val playable = refreshStreamUrls(collection.tracks.filter { it.isAvailableOnJellyfin || !it.localFilePath.isNullOrBlank() })
         if (playable.isNotEmpty()) {
@@ -818,12 +1015,126 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun startInstantRadio(seedItemId: String, displayLabel: String) {
+        val session = _uiState.value.session ?: return
+        if (seedItemId.isBlank() || seedItemId.startsWith("ext_") || seedItemId.startsWith("imp_")) return
+        viewModelScope.launch {
+            api.fetchInstantMix(session, seedItemId)
+                .onSuccess { mix ->
+                    if (mix.isNotEmpty()) {
+                        val hydrated = mergeWithLocalPaths(mix)
+                        player.playTracks(refreshStreamUrls(hydrated))
+                        showMessage(str(R.string.msg_radio_started, displayLabel))
+                    } else {
+                        showMessage("No radio mix tracks available")
+                    }
+                }
+                .onFailure { showMessage(it.message ?: "Radio unavailable") }
+        }
+    }
+
+    private fun loadLyricsForTrack(track: Track) {
+        loadedLyricsTrackId = track.id
+        lyricsFetchJob?.cancel()
+        lyricsFetchJob = viewModelScope.launch {
+            _uiState.update { it.copy(currentLyrics = null, isLoadingLyrics = true) }
+
+            // 1. Check offline cached lyrics file first (<2ms, works completely offline!)
+            val offlineLyrics = withContext(Dispatchers.IO) {
+                val safeBase = PanaApiClient.safeOfflineBaseName(track.id)
+                val f = File(File(appContext.filesDir, "offline_audio"), "$safeBase.lyrics.json")
+                if (f.exists()) {
+                    runCatching { json.decodeFromString<TrackLyrics>(f.readText()) }.getOrNull()
+                } else null
+            }
+            if (offlineLyrics != null) {
+                _uiState.update { it.copy(currentLyrics = offlineLyrics, isLoadingLyrics = false) }
+                return@launch
+            }
+
+            // 2. Fetch from Jellyfin native /Audio/{id}/Lyrics or Pana Connect LRCLIB
+            val session = _uiState.value.session
+            if (session == null) {
+                _uiState.update { it.copy(isLoadingLyrics = false) }
+                return@launch
+            }
+
+            api.fetchTrackLyrics(session, track)
+                .onSuccess { lyrics ->
+                    if (_uiState.value.playback.currentTrack?.id == track.id) {
+                        _uiState.update { it.copy(currentLyrics = lyrics, isLoadingLyrics = false) }
+                    }
+                }
+                .onFailure {
+                    if (_uiState.value.playback.currentTrack?.id == track.id) {
+                        _uiState.update { it.copy(currentLyrics = null, isLoadingLyrics = false) }
+                    }
+                }
+        }
+    }
+
+    fun openSleepTimerSheet(open: Boolean) {
+        _uiState.update { it.copy(showSleepTimerSheet = open) }
+    }
+
+    fun setSleepTimer(mode: SleepTimerMode) {
+        sleepTimerJob?.cancel()
+        player.setVolume(1f)
+        _uiState.update { it.copy(showSleepTimerSheet = false) }
+
+        if (mode == SleepTimerMode.OFF) {
+            sleepEndTrackId = null
+            _uiState.update { it.copy(sleepTimerMode = SleepTimerMode.OFF, sleepTimerRemainingSec = 0) }
+            showMessage(str(R.string.msg_sleep_timer_off))
+            return
+        }
+
+        if (mode == SleepTimerMode.END_OF_TRACK) {
+            sleepEndTrackId = _uiState.value.playback.currentTrack?.id
+            _uiState.update { it.copy(sleepTimerMode = SleepTimerMode.END_OF_TRACK, sleepTimerRemainingSec = 0) }
+            showMessage(str(R.string.msg_sleep_timer_set, str(R.string.sleep_timer_end_track)))
+            return
+        }
+
+        sleepEndTrackId = null
+        val totalSeconds = when (mode) {
+            SleepTimerMode.MIN_15 -> 15 * 60
+            SleepTimerMode.MIN_30 -> 30 * 60
+            SleepTimerMode.MIN_60 -> 60 * 60
+            else -> 0
+        }
+        val label = when (mode) {
+            SleepTimerMode.MIN_15 -> str(R.string.sleep_timer_15m)
+            SleepTimerMode.MIN_30 -> str(R.string.sleep_timer_30m)
+            SleepTimerMode.MIN_60 -> str(R.string.sleep_timer_60m)
+            else -> ""
+        }
+        _uiState.update { it.copy(sleepTimerMode = mode, sleepTimerRemainingSec = totalSeconds) }
+        showMessage(str(R.string.msg_sleep_timer_set, label))
+
+        sleepTimerJob = viewModelScope.launch {
+            var rem = totalSeconds
+            while (rem > 0 && isActive) {
+                delay(1000L)
+                rem--
+                _uiState.update { it.copy(sleepTimerRemainingSec = rem) }
+                if (rem in 1..4 && _uiState.value.offlineConfig.softTransitions) {
+                    player.setVolume(rem / 5f)
+                }
+            }
+            if (rem <= 0) {
+                player.pause()
+                player.setVolume(1f)
+                _uiState.update { it.copy(sleepTimerMode = SleepTimerMode.OFF, sleepTimerRemainingSec = 0) }
+            }
+        }
+    }
+
     fun togglePlayPause() = player.togglePlayPause()
     fun skipNext() = player.skipNext()
     fun skipPrevious() = player.skipPrevious()
     fun seekTo(ms: Long) = player.seekTo(ms)
     fun toggleShuffle() = player.toggleShuffle()
-    fun cycleRepeatMode() = player.cycleRepeatMode()
     fun moveQueueItem(fromIndex: Int, toIndex: Int) = player.moveQueueItem(fromIndex, toIndex)
     fun skipToQueueIndex(index: Int) = player.skipToQueueIndex(index)
 
@@ -850,6 +1161,7 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
     fun toggleDynamicAlbumAccent() {
         _uiState.update { s ->
             val enabled = !s.dynamicAlbumAccentEnabled
+            prefs.edit().putBoolean("dynamic_album_accent", enabled).apply()
             s.copy(
                 dynamicAlbumAccentEnabled = enabled,
                 currentAccent = if (enabled) s.currentAccent else DefaultPanaFallbackAccent
@@ -870,7 +1182,7 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // -------------------------------------------------------------------------
-    // Pinning, Explicit Downloads, Atomic Offline Sync & WorkManager
+    // Pinning, Decoupled Explicit Downloads, Favourites & Atomic Offline Sync
     // -------------------------------------------------------------------------
 
     fun togglePinCollection(collectionId: String) {
@@ -892,13 +1204,29 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * Toggles offline download independently of Jellyfin Favourite status.
+     */
     fun toggleExplicitCollectionDownload(collectionId: String) {
-        if (_uiState.value.offlineConfig.downloadMode == OfflineDownloadMode.FAVOURITES_ONLY) {
-            toggleFavoriteCollection(collectionId)
+        if (collectionId == SMART_FAVOURITES_PLAYLIST_ID) {
+            triggerOfflineSyncNow()
             return
         }
-        // In EVERYTHING mode, tapping the status button triggers an immediate sync check
-        triggerOfflineSyncNow()
+        val target = _uiState.value.collections.firstOrNull { it.id == collectionId } ?: return
+        val nowDownloaded = collectionId !in explicitDownloadIds && !target.isExplicitlyDownloaded
+        explicitDownloadIds = if (nowDownloaded) explicitDownloadIds + collectionId else explicitDownloadIds - collectionId
+        prefs.edit().putStringSet("explicit_download_ids", explicitDownloadIds).apply()
+
+        updateCollectionInState(collectionId) { it.copy(isExplicitlyDownloaded = nowDownloaded) }
+        viewModelScope.launch(Dispatchers.IO) {
+            dao.setCollectionExplicitlyDownloaded(collectionId, nowDownloaded)
+        }
+        recomputeOfflinePlan()
+        scheduleOfflineSyncDebounced()
+        showMessage(
+            if (nowDownloaded) str(R.string.msg_downloaded, target.title)
+            else str(R.string.msg_removed_download, target.title)
+        )
     }
 
     fun toggleFavoriteCollection(collectionId: String) {
@@ -906,11 +1234,10 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
         val target = _uiState.value.collections.firstOrNull { it.id == collectionId } ?: return
         val nowFav = !target.isFavorite
         updateCollectionInState(collectionId) {
-            it.copy(isFavorite = nowFav, isExplicitlyDownloaded = nowFav)
+            it.copy(isFavorite = nowFav)
         }
         viewModelScope.launch(Dispatchers.IO) {
             dao.setCollectionFavorite(collectionId, nowFav)
-            dao.setCollectionExplicitlyDownloaded(collectionId, nowFav)
         }
         recomputeOfflinePlan()
         scheduleOfflineSyncDebounced()
@@ -930,29 +1257,60 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
         if (!track.isAvailableOnJellyfin) return
         val nowFav = !track.isFavorite
         val updatedTrack = track.copy(isFavorite = nowFav)
+        player.updateTrackFavoriteFlag(track.id, nowFav)
 
-        // Update isFavorite across all collections and Smart Favourites playlist immediately
         _uiState.update { s ->
-            val updatedCols = s.collections.map { col ->
+            val hasSmartFav = s.collections.any { it.id == SMART_FAVOURITES_PLAYLIST_ID }
+            val mapped = s.collections.mapNotNull { col ->
                 if (col.id == SMART_FAVOURITES_PLAYLIST_ID) {
                     val nextTracks = if (nowFav) {
                         (listOf(updatedTrack) + col.tracks.filterNot { it.id == track.id })
                     } else {
                         col.tracks.filterNot { it.id == track.id }
                     }
-                    col.copy(
-                        tracks = nextTracks,
-                        ownedTrackCount = nextTracks.size,
-                        totalTrackCount = nextTracks.size,
-                        subtitle = str(R.string.detail_tracks_count, nextTracks.size)
-                    )
+                    if (nextTracks.isEmpty()) {
+                        null
+                    } else {
+                        col.copy(
+                            tracks = nextTracks,
+                            ownedTrackCount = nextTracks.size,
+                            totalTrackCount = nextTracks.size,
+                            coverUrl = nextTracks.firstOrNull()?.coverUrl,
+                            subtitle = str(R.string.detail_tracks_count, nextTracks.size)
+                        )
+                    }
                 } else {
                     col.copy(tracks = col.tracks.map { t -> if (t.id == track.id) t.copy(isFavorite = nowFav) else t })
                 }
             }
+            val finalCols = if (nowFav && !hasSmartFav) {
+                val createdSmartFav = MusicCollection(
+                    id = SMART_FAVOURITES_PLAYLIST_ID,
+                    kind = CollectionKind.PLAYLIST,
+                    title = str(R.string.favourites_playlist_title),
+                    subtitle = str(R.string.detail_tracks_count, 1),
+                    coverUrl = updatedTrack.coverUrl,
+                    totalTrackCount = 1,
+                    ownedTrackCount = 1,
+                    isPinned = true,
+                    isFavorite = true,
+                    isExplicitlyDownloaded = true,
+                    lastAccessedEpochMs = System.currentTimeMillis(),
+                    tracks = listOf(updatedTrack)
+                )
+                listOf(createdSmartFav) + mapped
+            } else mapped
+
+            val closeEmptyFav = !nowFav && s.selectedCollectionId == SMART_FAVOURITES_PLAYLIST_ID &&
+                finalCols.none { it.id == SMART_FAVOURITES_PLAYLIST_ID }
+
             s.copy(
-                collections = updatedCols,
-                localSearchHits = s.localSearchHits.map { t -> if (t.id == track.id) t.copy(isFavorite = nowFav) else t }
+                collections = finalCols,
+                backStack = if (closeEmptyFav && s.backStack.size > 1) s.backStack.dropLast(1) else s.backStack,
+                localSearchHits = s.localSearchHits.map { t -> if (t.id == track.id) t.copy(isFavorite = nowFav) else t },
+                artistDetail = s.artistDetail?.let { ad ->
+                    ad.copy(localTracks = ad.localTracks.map { t -> if (t.id == track.id) t.copy(isFavorite = nowFav) else t })
+                }
             )
         }
 
@@ -962,6 +1320,9 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
             if (smartFav != null) {
                 dao.upsertCollections(listOf(smartFav.toEntity()))
                 persistCollectionTracks(SMART_FAVOURITES_PLAYLIST_ID, smartFav.tracks)
+            } else {
+                dao.clearCrossRefsForCollection(SMART_FAVOURITES_PLAYLIST_ID)
+                dao.deleteCollectionById(SMART_FAVOURITES_PLAYLIST_ID)
             }
         }
 
@@ -977,6 +1338,192 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
             api.setFavorite(session, track.id, nowFav)
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Album Editions Picker, Soulseek Candidate Picker & Admin Server Audio
+    // -------------------------------------------------------------------------
+
+    fun openAlbumEditionsPicker(album: MusicCollection) {
+        val session = _uiState.value.session ?: return
+        if (!session.panaConnectAvailable) return
+        _uiState.update { it.copy(editionPicker = EditionPickerContext(album = album, isLoading = true)) }
+        viewModelScope.launch {
+            api.fetchAlbumEditions(session, album)
+                .onSuccess { editions ->
+                    _uiState.update { s ->
+                        val cur = s.editionPicker
+                        if (cur?.album?.id == album.id) {
+                            s.copy(editionPicker = cur.copy(isLoading = false, editions = editions))
+                        } else s
+                    }
+                }
+                .onFailure {
+                    _uiState.update { s ->
+                        val cur = s.editionPicker
+                        if (cur?.album?.id == album.id) s.copy(editionPicker = cur.copy(isLoading = false)) else s
+                    }
+                }
+        }
+    }
+
+    fun dismissAlbumEditionsPicker() {
+        _uiState.update { it.copy(editionPicker = null) }
+    }
+
+    fun selectAlbumEdition(edition: AlbumEdition) {
+        val picker = _uiState.value.editionPicker ?: return
+        val session = _uiState.value.session ?: return
+        val album = picker.album
+        _uiState.update { it.copy(editionPicker = null, isLoadingRemoteAlbum = true) }
+
+        viewModelScope.launch {
+            api.fetchPartialAlbum(session, album, preferredReleaseId = edition.releaseId)
+                .onSuccess { updated ->
+                    val mergedTracks = mergeWithLocalPaths(updated.tracks)
+                    val finalAlbum = updated.copy(tracks = mergedTracks)
+                    if (!album.id.startsWith("ext_")) {
+                        persistCollectionTracks(album.id, mergedTracks)
+                        withContext(Dispatchers.IO) { dao.upsertCollections(listOf(finalAlbum.toEntity())) }
+                    }
+                    updateCollectionInState(album.id) { finalAlbum }
+                    _uiState.update { it.copy(isLoadingRemoteAlbum = false) }
+                    showMessage(str(R.string.msg_edition_updated))
+                }
+                .onFailure {
+                    _uiState.update { it.copy(isLoadingRemoteAlbum = false) }
+                    showMessage(it.message ?: "Failed to switch edition")
+                }
+        }
+    }
+
+    fun openTrackSoulseekPicker(track: Track) {
+        val session = _uiState.value.session ?: return
+        if (!session.panaConnectAvailable) return
+        val query = "${track.artist} ${track.title}".trim()
+        val ctx = CandidatePickerContext(
+            isAlbum = false,
+            title = track.title,
+            artist = track.artist,
+            albumTitle = track.albumTitle.ifBlank { null },
+            mbReleaseGroupId = track.musicBrainzReleaseGroupId,
+            mbRecordingId = track.musicBrainzRecordingId,
+            releaseYear = track.releaseYear,
+            isLoading = true
+        )
+        _uiState.update { it.copy(candidatePicker = ctx) }
+        viewModelScope.launch {
+            api.searchSoulseekCandidates(
+                session = session,
+                query = query,
+                durationMs = track.durationMs.takeIf { it > 0L }?.toInt()
+            ).onSuccess { res ->
+                _uiState.update { s ->
+                    s.candidatePicker?.let { cur -> s.copy(candidatePicker = cur.copy(isLoading = false, results = res)) } ?: s
+                }
+            }.onFailure {
+                _uiState.update { s ->
+                    s.candidatePicker?.let { cur -> s.copy(candidatePicker = cur.copy(isLoading = false)) } ?: s
+                }
+            }
+        }
+    }
+
+    fun openAlbumSoulseekPicker(album: MusicCollection) {
+        val session = _uiState.value.session ?: return
+        if (!session.panaConnectAvailable) return
+        val query = "${album.artist.orEmpty()} ${album.title}".trim()
+        val ctx = CandidatePickerContext(
+            isAlbum = true,
+            title = album.title,
+            artist = album.artist.orEmpty(),
+            albumTitle = album.title,
+            mbReleaseGroupId = album.musicBrainzReleaseGroupId,
+            releaseYear = album.releaseYear,
+            isLoading = true
+        )
+        _uiState.update { it.copy(candidatePicker = ctx) }
+        viewModelScope.launch {
+            api.searchSoulseekCandidates(
+                session = session,
+                query = query,
+                expectedTracks = album.totalTrackCount.takeIf { it > 0 }
+            ).onSuccess { res ->
+                _uiState.update { s ->
+                    s.candidatePicker?.let { cur -> s.copy(candidatePicker = cur.copy(isLoading = false, results = res)) } ?: s
+                }
+            }.onFailure {
+                _uiState.update { s ->
+                    s.candidatePicker?.let { cur -> s.copy(candidatePicker = cur.copy(isLoading = false)) } ?: s
+                }
+            }
+        }
+    }
+
+    fun dismissCandidatePicker() {
+        _uiState.update { it.copy(candidatePicker = null) }
+    }
+
+    fun selectManualTrackCandidate(file: SlskdCandidateFile) {
+        val ctx = _uiState.value.candidatePicker ?: return
+        val session = _uiState.value.session ?: return
+        _uiState.update { it.copy(candidatePicker = null) }
+        viewModelScope.launch {
+            api.requestManualCandidateAcquisition(
+                session = session,
+                kind = AcquisitionKind.SINGLE_TRACK,
+                title = ctx.title,
+                artist = ctx.artist,
+                albumTitle = ctx.albumTitle,
+                files = listOf(file),
+                mbReleaseGroupId = ctx.mbReleaseGroupId,
+                mbRecordingId = ctx.mbRecordingId,
+                releaseYear = ctx.releaseYear
+            ).onSuccess {
+                showMessage(str(R.string.msg_track_queued, ctx.title))
+                ensureAcquisitionPollerRunning()
+            }.onFailure { showMessage(it.message ?: "Download request failed") }
+        }
+    }
+
+    fun selectManualFolderCandidate(folder: SlskdFolderCandidate) {
+        val ctx = _uiState.value.candidatePicker ?: return
+        val session = _uiState.value.session ?: return
+        _uiState.update { it.copy(candidatePicker = null) }
+        viewModelScope.launch {
+            api.requestManualCandidateAcquisition(
+                session = session,
+                kind = AcquisitionKind.FULL_ALBUM,
+                title = ctx.title,
+                artist = ctx.artist,
+                albumTitle = ctx.albumTitle ?: ctx.title,
+                files = folder.files,
+                mbReleaseGroupId = ctx.mbReleaseGroupId,
+                releaseYear = ctx.releaseYear
+            ).onSuccess {
+                showMessage(str(R.string.msg_album_requested, ctx.title))
+                ensureAcquisitionPollerRunning()
+            }.onFailure { showMessage(it.message ?: "Album download request failed") }
+        }
+    }
+
+    fun updateServerAudioSettings(transform: (ServerAudioSettings) -> ServerAudioSettings) {
+        val session = _uiState.value.session ?: return
+        if (!session.isAdmin || !session.panaConnectAvailable) return
+        val next = transform(_uiState.value.serverAudioSettings)
+        _uiState.update { it.copy(serverAudioSettings = next) }
+        viewModelScope.launch {
+            api.updateServerAudioSettings(session, next)
+                .onSuccess { saved ->
+                    _uiState.update { it.copy(serverAudioSettings = saved) }
+                    showMessage(str(R.string.msg_server_audio_saved))
+                }
+                .onFailure { showMessage(it.message ?: "Failed to update server settings") }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Playlist Editing & Admin Actions
+    // -------------------------------------------------------------------------
 
     fun openEditPlaylistSheet(playlist: MusicCollection) {
         if (playlist.kind != CollectionKind.PLAYLIST || playlist.id == SMART_FAVOURITES_PLAYLIST_ID) return
@@ -1017,7 +1564,7 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
             if (coverJpegBytes != null && coverJpegBytes.isNotEmpty()) {
                 api.uploadPlaylistImage(session, playlistId, coverJpegBytes)
                     .onSuccess {
-                        cacheBustedCover = "${session.serverUrl}/Items/$playlistId/Images/Primary?maxWidth=500&api_key=${session.accessToken}&t=${System.currentTimeMillis()}"
+                        cacheBustedCover = api.buildImageUrl(session, playlistId, cacheBustMillis = System.currentTimeMillis())
                     }
                     .onFailure {
                         showMessage(it.message ?: "Cover upload failed")
@@ -1031,7 +1578,7 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             withContext(Dispatchers.IO) {
-                dao.updateCollectionMeta(playlistId, cleanName, isPublic)
+                dao.updateCollectionMeta(playlistId, cleanName, isPublic, cacheBustedCover)
             }
             showMessage(str(R.string.msg_playlist_updated, cleanName))
         }
@@ -1049,6 +1596,104 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun cancelOrDismissJob(job: AcquisitionJob) {
+        val session = _uiState.value.session ?: return
+        _uiState.update { s ->
+            s.copy(
+                allJobs = s.allJobs.filterNot { it.jobId == job.jobId },
+                activeJobs = s.activeJobs.filterNot { it.jobId == job.jobId }
+            )
+        }
+        viewModelScope.launch {
+            api.cancelOrDeleteJob(session, job.jobId)
+                .onSuccess { showMessage(str(R.string.msg_job_removed, job.displayTitle)) }
+                .onFailure { showMessage(it.message ?: "Failed to remove request") }
+        }
+    }
+
+    fun clearFinishedJobs() {
+        val session = _uiState.value.session ?: return
+        _uiState.update { s ->
+            val remaining = s.allJobs.filter { it.state != AcquisitionState.COMPLETED && it.state != AcquisitionState.FAILED }
+            s.copy(allJobs = remaining, activeJobs = remaining)
+        }
+        viewModelScope.launch {
+            api.clearFinishedJobs(session)
+                .onSuccess { showMessage(str(R.string.msg_jobs_cleared)) }
+                .onFailure { showMessage(it.message ?: "Failed to clear finished requests") }
+        }
+    }
+
+    fun refreshAlbumTracklistCache(album: MusicCollection) {
+        val session = _uiState.value.session ?: return
+        if (!session.isAdmin) return
+        viewModelScope.launch {
+            api.resetAlbumTracklistCache(session, album)
+                .onSuccess {
+                    showMessage(str(R.string.msg_tracklist_refreshed, album.title))
+                    hydrateCollectionDetails(session, album)
+                }
+                .onFailure { showMessage(it.message ?: "Failed to refresh tracklist") }
+        }
+    }
+
+    fun requestDeleteFromServer(target: ServerDeleteTarget) {
+        if (_uiState.value.session?.isAdmin != true) return
+        _uiState.update { it.copy(pendingServerDelete = target) }
+    }
+
+    fun dismissDeleteFromServer() {
+        _uiState.update { it.copy(pendingServerDelete = null) }
+    }
+
+    fun confirmDeleteFromServer() {
+        val target = _uiState.value.pendingServerDelete ?: return
+        val session = _uiState.value.session ?: return
+        _uiState.update { it.copy(pendingServerDelete = null) }
+        if (!session.isAdmin) return
+
+        viewModelScope.launch {
+            api.deleteJellyfinItem(session, target.id)
+                .onSuccess {
+                    if (target.isCollection) {
+                        withContext(Dispatchers.IO) {
+                            dao.clearCrossRefsForCollection(target.id)
+                            dao.deleteCollectionById(target.id)
+                        }
+                        _uiState.update { s ->
+                            val popOpen = s.selectedCollectionId == target.id && s.backStack.size > 1
+                            s.copy(
+                                collections = s.collections.filterNot { it.id == target.id },
+                                recentlyPlayedAlbums = s.recentlyPlayedAlbums.filterNot { it.id == target.id },
+                                backStack = if (popOpen) s.backStack.dropLast(1) else s.backStack
+                            )
+                        }
+                    } else {
+                        withContext(Dispatchers.IO) {
+                            dao.deleteCrossRefsForTrack(target.id)
+                            dao.deleteTrackById(target.id)
+                        }
+                        _uiState.update { s ->
+                            s.copy(
+                                collections = s.collections.map { col ->
+                                    val filtered = col.tracks.filterNot { it.id == target.id }
+                                    if (filtered.size == col.tracks.size) col
+                                    else col.copy(
+                                        tracks = filtered,
+                                        ownedTrackCount = filtered.count { it.isAvailableOnJellyfin }
+                                    )
+                                },
+                                localSearchHits = s.localSearchHits.filterNot { it.id == target.id }
+                            )
+                        }
+                    }
+                    recomputeOfflinePlan()
+                    showMessage(str(R.string.msg_deleted_from_server, target.title))
+                }
+                .onFailure { showMessage(it.message ?: "Delete failed") }
+        }
+    }
+
     fun updateOfflineConfig(transform: (OfflineAudioConfig) -> OfflineAudioConfig) {
         val next = transform(_uiState.value.offlineConfig)
         persistOfflineConfig(next)
@@ -1056,6 +1701,19 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
         PanaOfflineSyncWorker.enqueuePeriodic(appContext, next.wifiOnly)
         recomputeOfflinePlan()
         scheduleOfflineSyncDebounced()
+    }
+
+    fun setRequireHttpsEverywhere(enabled: Boolean) {
+        val activeUrl = _uiState.value.session?.serverUrl.orEmpty()
+        if (enabled && activeUrl.startsWith("http://", ignoreCase = true)) {
+            showMessage(str(R.string.msg_https_required_reconnect))
+            return
+        }
+        SecureSessionStore.setHttpsRequiredEverywhere(appContext, enabled)
+        _uiState.update { it.copy(requireHttpsEverywhere = enabled) }
+        if (_uiState.value.session == null && _uiState.value.onboarding.serverUrlInput.isNotBlank()) {
+            probeServerNow()
+        }
     }
 
     fun triggerOfflineSyncNow() {
@@ -1074,7 +1732,7 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // -------------------------------------------------------------------------
-    // Universal Search (Room FTS4 <5ms Local + 250ms Debounced Pana Global)
+    // Universal Search
     // -------------------------------------------------------------------------
 
     fun onSearchQueryChanged(query: String) {
@@ -1095,7 +1753,6 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         searchJob = viewModelScope.launch {
-            // Tier 0 (<5ms): instant Room FTS4 local search (works offline!)
             val ftsToken = q.split(Regex("\\s+"))
                 .filter { it.isNotBlank() }
                 .joinToString(" ") { token -> "${token.replace("\"", "")}*" }
@@ -1118,8 +1775,8 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
             }
             _uiState.update { it.copy(localSearchHits = inMemoryFallback) }
 
-            // Tier 1 (250ms debounce): Pana Connect global catalog search
             val session = _uiState.value.session ?: return@launch
+            if (!session.panaConnectAvailable) return@launch
             delay(250L)
             _uiState.update { it.copy(isSearchingRemote = true) }
             api.universalSearch(session, q)
@@ -1160,7 +1817,7 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // -------------------------------------------------------------------------
-    // Playlist CRUD (Create, Add Track, Remove Track)
+    // Playlist CRUD
     // -------------------------------------------------------------------------
 
     fun openAddToPlaylistSheet(track: Track) {
@@ -1208,7 +1865,6 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
             showMessage(str(R.string.msg_remove_playlist_refresh))
             return
         }
-        // Optimistic update
         updateCollectionInState(playlistId) { col ->
             val remaining = col.tracks.filterNot { it.playlistItemId == entryId }
             col.copy(
@@ -1229,7 +1885,7 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openManualPlaylistImport() {
-        _uiState.update { it.copy(incomingShareUrl = "") }
+        _uiState.update { it.copy(incomingShareUrl = "", importedPreview = null, isImportingPlaylist = false) }
     }
 
     // -------------------------------------------------------------------------
@@ -1238,6 +1894,7 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun requestMissingTrack(track: Track) {
         val session = _uiState.value.session ?: return
+        if (!session.panaConnectAvailable) return
         markTrackStateLocally(track.id, AcquisitionState.QUEUED)
         viewModelScope.launch {
             api.requestTrackAcquisition(session, track)
@@ -1251,6 +1908,7 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun requestFullAlbum(album: MusicCollection) {
         val session = _uiState.value.session ?: return
+        if (!session.panaConnectAvailable) return
         updateCollectionInState(album.id) { col ->
             col.copy(tracks = col.tracks.map { t ->
                 if (t.isAvailableOnJellyfin) t else t.copy(acquisitionState = AcquisitionState.QUEUED)
@@ -1322,7 +1980,6 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
                     }
 
                     if (active.isEmpty()) {
-                        // Stop polling once queue drains; restarts immediately on next request
                         return@launch
                     }
                 }
@@ -1361,54 +2018,110 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // -------------------------------------------------------------------------
-    // Level 1 Share Sheet Playlist Import (Persisted in Room)
+    // Level 2 Share Sheet & Multi-Platform Playlist Import (Preview + Jellyfin Sync)
     // -------------------------------------------------------------------------
 
     fun onExternalPlaylistUrlReceived(rawText: String) {
         val url = Regex("""https?://\S+""").find(rawText)?.value ?: return
-        if (!url.contains("spotify.com/", ignoreCase = true) &&
-            !url.contains("music.apple.com/", ignoreCase = true)
-        ) return
-        _uiState.update { it.copy(incomingShareUrl = url) }
+        val supported = listOf("spotify.com/", "music.apple.com/", "deezer.com/", "youtube.com/", "tidal.com/")
+            .any { url.contains(it, ignoreCase = true) }
+        if (!supported) return
+        _uiState.update { it.copy(incomingShareUrl = url, importedPreview = null, isImportingPlaylist = false) }
+        if (_uiState.value.session?.panaConnectAvailable == true) {
+            previewPlaylistImport(url)
+        }
     }
 
     fun dismissShareImport() {
-        _uiState.update { it.copy(incomingShareUrl = null, importedPreview = null) }
+        if (_uiState.value.isImportingPlaylist) return
+        _uiState.update { it.copy(incomingShareUrl = null, importedPreview = null, isImportingPlaylist = false) }
+    }
+
+    fun previewPlaylistImport(url: String) {
+        val session = _uiState.value.session ?: return
+        if (!session.panaConnectAvailable || _uiState.value.isImportingPlaylist) return
+        val isM3u = url.trimStart().startsWith("#EXTM3U", ignoreCase = true)
+        _uiState.update { it.copy(isImportingPlaylist = true, importedPreview = null) }
+        viewModelScope.launch {
+            api.importExternalPlaylist(
+                session = session,
+                url = if (isM3u) null else url.trim(),
+                queueMissing = false,
+                previewOnly = true,
+                syncToJellyfin = false,
+                rawM3uContent = if (isM3u) url else null
+            ).onSuccess { preview ->
+                _uiState.update { it.copy(importedPreview = preview, isImportingPlaylist = false) }
+            }.onFailure { err ->
+                _uiState.update { it.copy(isImportingPlaylist = false) }
+                showMessage(err.message ?: "Could not preview playlist")
+            }
+        }
     }
 
     fun confirmPlaylistImport(url: String, customName: String?, queueMissing: Boolean, pinOffline: Boolean) {
         val session = _uiState.value.session ?: return
+        if (_uiState.value.isImportingPlaylist) return
+        val isM3u = url.trimStart().startsWith("#EXTM3U", ignoreCase = true)
+        _uiState.update { it.copy(isImportingPlaylist = true) }
+
         viewModelScope.launch {
-            api.importExternalPlaylist(session, url, queueMissing, customName)
-                .onSuccess { preview ->
+            api.importExternalPlaylist(
+                session = session,
+                url = if (isM3u) null else url.trim(),
+                queueMissing = queueMissing,
+                customName = customName,
+                previewOnly = false,
+                syncToJellyfin = true,
+                rawM3uContent = if (isM3u) url else null
+            )
+                .onSuccess { result ->
+                    // Ensure native Jellyfin playlist exists (created by pana or client fallback)
+                    val matchedIds = result.tracks.filter { it.isAvailableOnJellyfin }.map { it.id }
+                    val resolvedPlaylistId = result.jellyfinPlaylistId
+                        ?: api.createPlaylist(session, result.playlistName, matchedIds).getOrNull()
+                        ?: "imp_${UUID.randomUUID().toString().take(8)}"
+
+                    if (pinOffline) {
+                        explicitDownloadIds = explicitDownloadIds + resolvedPlaylistId
+                        prefs.edit().putStringSet("explicit_download_ids", explicitDownloadIds).apply()
+                    }
+
                     val imported = MusicCollection(
-                        id = "imp_${UUID.randomUUID().toString().take(8)}",
+                        id = resolvedPlaylistId,
                         kind = CollectionKind.PLAYLIST,
-                        title = preview.playlistName,
-                        subtitle = "${preview.matchedCount}/${preview.totalTracks} available",
-                        totalTrackCount = preview.totalTracks,
-                        ownedTrackCount = preview.matchedCount,
+                        title = result.playlistName,
+                        subtitle = "${result.matchedCount}/${result.totalTracks} available",
+                        coverUrl = result.coverUrl,
+                        totalTrackCount = result.totalTracks,
+                        ownedTrackCount = result.matchedCount,
                         isExplicitlyDownloaded = pinOffline,
                         lastAccessedEpochMs = System.currentTimeMillis(),
-                        tracks = preview.tracks
+                        tracks = result.tracks
                     )
                     withContext(Dispatchers.IO) {
                         dao.upsertCollections(listOf(imported.toEntity()))
-                        persistCollectionTracks(imported.id, preview.tracks)
+                        persistCollectionTracks(imported.id, result.tracks)
                     }
                     _uiState.update {
                         it.copy(
-                            collections = listOf(imported) + it.collections,
+                            collections = listOf(imported) + it.collections.filterNot { c -> c.id == imported.id },
                             incomingShareUrl = null,
+                            importedPreview = null,
+                            isImportingPlaylist = false,
                             backStack = it.backStack.filterNot { r -> r == PanaRoute.Tab(PanaTab.LIBRARY) } + PanaRoute.Tab(PanaTab.LIBRARY)
                         )
                     }
                     recomputeOfflinePlan()
                     if (pinOffline) scheduleOfflineSyncDebounced()
                     if (queueMissing) ensureAcquisitionPollerRunning()
-                    showMessage(str(R.string.msg_playlist_imported, preview.playlistName))
+                    refreshRemoteLibrary(session)
+                    showMessage(str(R.string.msg_playlist_imported, result.playlistName))
                 }
-                .onFailure { showMessage(it.message ?: "Import failed") }
+                .onFailure { err ->
+                    _uiState.update { it.copy(isImportingPlaylist = false) }
+                    showMessage(err.message ?: "Import failed")
+                }
         }
     }
 
@@ -1430,12 +2143,16 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
         val allTracks = dao.getAllTracks().associateBy { it.id }
         val crossRefs = dao.getAllCrossRefs().groupBy { it.collectionId }
 
-        val hydrated = cols.map { col ->
+        val hydrated = cols.mapNotNull { col ->
             val seenOwned = mutableSetOf<String>()
             val colTracks = crossRefs[col.id].orEmpty()
                 .mapNotNull { allTracks[it.trackId]?.toDomain() }
                 .filter { t -> if (!t.isAvailableOnJellyfin) true else seenOwned.add(t.id) }
-            col.toDomain(colTracks)
+            if (col.id == SMART_FAVOURITES_PLAYLIST_ID && colTracks.isEmpty()) null
+            else col.toDomain(colTracks).copy(
+                isPinned = col.isPinned || col.id in pinnedCollectionIds,
+                isExplicitlyDownloaded = col.isExplicitlyDownloaded || col.id in explicitDownloadIds
+            )
         }
         _uiState.update { it.copy(collections = hydrated) }
         recomputeOfflinePlan()
@@ -1481,7 +2198,6 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
         val now = System.currentTimeMillis()
         val currentTrack = playback.currentTrack
 
-        // Persist playback snapshot periodically or on track/state change
         val trackChanged = currentTrack?.id != lastReportedTrackId
         val playStateChanged = playback.isPlaying != lastReportedIsPlaying
         if (playback.queue.isNotEmpty() && (trackChanged || playStateChanged || now - lastSnapshotSaveEpochMs >= 5000L)) {
@@ -1491,14 +2207,12 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
                     queue = playback.queue.take(100),
                     currentIndex = playback.currentIndex.coerceIn(0, (playback.queue.size - 1).coerceAtLeast(0)),
                     positionMs = playback.positionMs,
-                    shuffleEnabled = playback.shuffleEnabled,
-                    repeatModeName = playback.repeatMode.name
+                    shuffleEnabled = playback.shuffleEnabled
                 )
                 prefs.edit().putString("playback_snapshot", json.encodeToString(snap)).apply()
             }
         }
 
-        // Report playback sessions to Jellyfin so Play Counts & Recently Played stay accurate
         val session = _uiState.value.session ?: return
         if (trackChanged) {
             val prevId = lastReportedTrackId
@@ -1590,9 +2304,16 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _uiState.update { it.copy(isLoadingLibrary = true) }
             val bridgeOk = api.checkPanaConnectAvailable(session)
-            val updatedSession = session.copy(panaConnectAvailable = bridgeOk)
+            val isAdmin = api.fetchIsAdmin(session)
+            val updatedSession = session.copy(panaConnectAvailable = bridgeOk, isAdmin = isAdmin)
             persistSession(updatedSession)
             _uiState.update { it.copy(session = updatedSession) }
+
+            if (isAdmin && bridgeOk) {
+                api.fetchServerAudioSettings(updatedSession).onSuccess { audio ->
+                    _uiState.update { it.copy(serverAudioSettings = audio) }
+                }
+            }
 
             api.fetchLibraryCollections(updatedSession)
                 .onSuccess { remoteCols ->
@@ -1601,52 +2322,58 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
 
                     val merged = remoteCols.map { remote ->
                         val local = existingLocal[remote.id]
+                        val explicit = (remote.id in explicitDownloadIds) || (local?.isExplicitlyDownloaded == true)
                         remote.copy(
                             isPinned = (remote.id in pinnedCollectionIds) || (local?.isPinned == true),
                             isFavorite = remote.isFavorite,
-                            isExplicitlyDownloaded = remote.isFavorite,
+                            isExplicitlyDownloaded = explicit,
                             isAutoCachedOffline = local?.isAutoCachedOffline ?: false,
                             lastAccessedEpochMs = local?.lastAccessedEpochMs ?: System.currentTimeMillis(),
                             tracks = existingTracksByCol[remote.id].orEmpty()
                         )
                     }
 
-                    // Build Smart Favourites playlist synced directly from Jellyfin IsFavorite audio tracks
                     val favTracks = api.fetchFavoriteTracks(updatedSession).getOrElse {
                         existingTracksByCol[SMART_FAVOURITES_PLAYLIST_ID].orEmpty()
                     }
                     val mergedFavTracks = mergeWithLocalPaths(favTracks)
-                    val smartFavourites = MusicCollection(
-                        id = SMART_FAVOURITES_PLAYLIST_ID,
-                        kind = CollectionKind.PLAYLIST,
-                        title = str(R.string.favourites_playlist_title),
-                        subtitle = str(R.string.detail_tracks_count, mergedFavTracks.size),
-                        coverUrl = mergedFavTracks.firstOrNull()?.coverUrl,
-                        totalTrackCount = mergedFavTracks.size,
-                        ownedTrackCount = mergedFavTracks.size,
-                        isPinned = true,
-                        isFavorite = true,
-                        isExplicitlyDownloaded = true,
-                        lastAccessedEpochMs = System.currentTimeMillis(),
-                        tracks = mergedFavTracks
-                    )
+                    val smartFavouritesList = if (mergedFavTracks.isNotEmpty()) {
+                        listOf(
+                            MusicCollection(
+                                id = SMART_FAVOURITES_PLAYLIST_ID,
+                                kind = CollectionKind.PLAYLIST,
+                                title = str(R.string.favourites_playlist_title),
+                                subtitle = str(R.string.detail_tracks_count, mergedFavTracks.size),
+                                coverUrl = mergedFavTracks.firstOrNull()?.coverUrl,
+                                totalTrackCount = mergedFavTracks.size,
+                                ownedTrackCount = mergedFavTracks.size,
+                                isPinned = true,
+                                isFavorite = true,
+                                isExplicitlyDownloaded = true,
+                                lastAccessedEpochMs = System.currentTimeMillis(),
+                                tracks = mergedFavTracks
+                            )
+                        )
+                    } else emptyList()
 
-                    // Keep locally imported hybrid playlists that aren't native Jellyfin items yet
                     val localImported = _uiState.value.collections.filter { it.id.startsWith("imp_") }
-                    val finalList = (listOf(smartFavourites) + localImported + merged).distinctBy { it.id }
+                    val finalList = (smartFavouritesList + localImported + merged).distinctBy { it.id }
 
                     withContext(Dispatchers.IO) {
                         dao.upsertCollections(finalList.map { it.toEntity() })
-                        persistCollectionTracks(SMART_FAVOURITES_PLAYLIST_ID, mergedFavTracks)
+                        if (mergedFavTracks.isNotEmpty()) {
+                            persistCollectionTracks(SMART_FAVOURITES_PLAYLIST_ID, mergedFavTracks)
+                        } else {
+                            dao.clearCrossRefsForCollection(SMART_FAVOURITES_PLAYLIST_ID)
+                            dao.deleteCollectionById(SMART_FAVOURITES_PLAYLIST_ID)
+                        }
                     }
-                    _uiState.update { it.copy(collections = finalList, isLoadingLibrary = false) }
+                    _uiState.update { it.copy(collections = finalList, isLoadingLibrary = false, isRefreshingLibrary = false) }
                     recomputeOfflinePlan()
 
-                    // Kick off atomic WorkManager offline sync according to user config
                     PanaOfflineSyncWorker.enqueue(appContext, _uiState.value.offlineConfig.wifiOnly)
                     PanaOfflineSyncWorker.enqueuePeriodic(appContext, _uiState.value.offlineConfig.wifiOnly)
 
-                    // Populate Recently Played carousel from Jellyfin history
                     api.fetchRecentlyPlayedAlbums(updatedSession).onSuccess { recentPlayed ->
                         val enriched = recentPlayed.map { rp ->
                             finalList.firstOrNull { it.id == rp.id } ?: rp
@@ -1654,7 +2381,6 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
                         _uiState.update { it.copy(recentlyPlayedAlbums = enriched) }
                     }
 
-                    // Populate Discover Albums carousel
                     val seedArtist = merged.firstOrNull { !it.artist.isNullOrBlank() }?.artist
                     if (!seedArtist.isNullOrBlank() && updatedSession.panaConnectAvailable) {
                         api.universalSearch(updatedSession, seedArtist).onSuccess { res ->
@@ -1665,7 +2391,7 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
                 .onFailure {
-                    _uiState.update { it.copy(isLoadingLibrary = false) }
+                    _uiState.update { it.copy(isLoadingLibrary = false, isRefreshingLibrary = false) }
                 }
         }
     }
@@ -1701,25 +2427,35 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun restorePersistedState() {
         runCatching {
+            val savedAccentEnabled = prefs.getBoolean("dynamic_album_accent", true)
+            val savedRequireHttps = SecureSessionStore.isHttpsRequiredEverywhere(appContext)
+            val savedSort = prefs.getString("library_sort_mode", null)?.let {
+                runCatching { LibrarySortMode.valueOf(it) }.getOrNull()
+            } ?: LibrarySortMode.RECENT
+            _uiState.update {
+                it.copy(
+                    dynamicAlbumAccentEnabled = savedAccentEnabled,
+                    requireHttpsEverywhere = savedRequireHttps,
+                    librarySortMode = savedSort
+                )
+            }
             prefs.getString("offline_config", null)?.let { raw ->
                 _uiState.update { it.copy(offlineConfig = json.decodeFromString<OfflineAudioConfig>(raw)) }
             }
-            prefs.getString("jellyfin_session", null)?.let { raw ->
-                _uiState.update { it.copy(session = json.decodeFromString<JellyfinSession>(raw)) }
+            SecureSessionStore.readSession(appContext)?.let { savedSession ->
+                _uiState.update { it.copy(session = savedSession) }
             }
             prefs.getString("recent_searches", null)?.let { raw ->
                 _uiState.update { it.copy(recentSearches = json.decodeFromString<List<String>>(raw)) }
             }
             prefs.getString("playback_snapshot", null)?.let { raw ->
                 val snap = json.decodeFromString<PlaybackSnapshot>(raw)
-                val repeat = runCatching { PanaRepeatMode.valueOf(snap.repeatModeName) }.getOrDefault(PanaRepeatMode.OFF)
                 if (snap.queue.isNotEmpty()) {
                     player.restoreQueue(
                         tracks = refreshStreamUrls(snap.queue),
                         startIndex = snap.currentIndex,
                         positionMs = snap.positionMs,
-                        shuffleEnabled = snap.shuffleEnabled,
-                        repeatMode = repeat
+                        shuffleEnabled = snap.shuffleEnabled
                     )
                 }
             }
@@ -1727,10 +2463,7 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun persistSession(session: JellyfinSession?) {
-        prefs.edit().apply {
-            if (session == null) remove("jellyfin_session")
-            else putString("jellyfin_session", json.encodeToString(session))
-        }.apply()
+        SecureSessionStore.writeSession(appContext, session)
     }
 
     private fun persistOfflineConfig(config: OfflineAudioConfig) {
@@ -1741,11 +2474,14 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
         val state = _uiState.value
         val downloadEverything = state.offlineConfig.downloadMode == OfflineDownloadMode.EVERYTHING
         val units = state.collections.map { col ->
-            val isPinnedFav = col.isFavorite || col.id == SMART_FAVOURITES_PLAYLIST_ID
+            val isPinnedUnit = col.isExplicitlyDownloaded ||
+                col.id in explicitDownloadIds ||
+                col.isFavorite ||
+                col.id == SMART_FAVOURITES_PLAYLIST_ID
             OfflineCollectionUnit(
                 id = col.id,
                 kind = col.kind,
-                isExplicitlyDownloaded = isPinnedFav,
+                isExplicitlyDownloaded = isPinnedUnit,
                 lastAccessedEpochMs = col.lastAccessedEpochMs,
                 tracks = col.tracks
                     .filter { it.isAvailableOnJellyfin }
@@ -1764,7 +2500,7 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
                 offlinePlan = plan,
                 collections = s.collections.map { col ->
                     col.copy(
-                        isExplicitlyDownloaded = col.isFavorite || col.id == SMART_FAVOURITES_PLAYLIST_ID,
+                        isExplicitlyDownloaded = col.isExplicitlyDownloaded || col.id in explicitDownloadIds || col.id == SMART_FAVOURITES_PLAYLIST_ID,
                         isAutoCachedOffline = col.id in plan.autoCachedCollectionIds
                     )
                 }
@@ -1776,6 +2512,8 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
         quickConnectPollJob?.cancel()
         acquisitionPollJob?.cancel()
         offlineScheduleJob?.cancel()
+        lyricsFetchJob?.cancel()
+        sleepTimerJob?.cancel()
         player.release()
         super.onCleared()
     }

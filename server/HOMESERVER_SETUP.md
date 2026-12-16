@@ -20,7 +20,17 @@ Before modifying anything, inspect your existing Docker Compose / containers to 
 
 ---
 
-## Step 2 — Build & Install `Pana Connect` Plugin into Jellyfin 12.4
+## Step 2 — Install `Pana Connect` Plugin into Jellyfin 12.4
+
+### Option A (Recommended — Automatic GitHub Plugin Repository)
+*(Requires the GitHub repo / releases to be public so Jellyfin can fetch `manifest.json` without a GitHub token.)*
+
+1. In Jellyfin, go to **Dashboard -> Plugins -> Repositories -> +**:
+   - **Repository Name**: `Pana Connect`
+   - **Repository URL**: `https://github.com/ryxxxx/Pana/releases/download/plugin-latest/manifest.json`
+2. Open **Catalog -> Music -> Pana Connect -> Install**, then restart Jellyfin. Future pushes to `Jellyfin.Plugin.PanaConnect` on `main` automatically publish a new build version (`1.0.0.<build>`) so Jellyfin updates the plugin in-place.
+
+### Option B (Local Build / Private Repo Fallback)
 
 ```bash
 git clone https://github.com/ryxxxx/pana.git
@@ -54,10 +64,11 @@ Generate a strong random internal secret (e.g. `openssl rand -hex 32`) and add t
 - `PANA__Audio__PostProcessEnabled`: `true` *(or `false` if `slskd` already handles Opus 160 post-processing)*
 - `PANA__Audio__Codec`: `opus`
 - `PANA__Audio__BitrateKbps`: `160`
-- Mount volumes:
-  - `./data/pana:/data` (SQLite cache & job queue)
-  - `<slskd-downloads-host-path>:/downloads`
-  - `<jellyfin-music-host-path>:/music`
+- Mount volumes (ensure `./data/pana` and `/music` are writable by `$APP_UID` / UID `1654`):
+  - `./data/pana:/data:rw` (SQLite cache & job queue)
+  - `<slskd-downloads-host-path>:/downloads:rw` *(or `:ro` if `PANA__Audio__CleanupSourceDownloads=false`)*
+  - `<jellyfin-music-host-path>:/music:rw`
+- Keep the runtime sandbox flags from `docker-compose.example.yml` enabled (`read_only: true`, `tmpfs: [/tmp:rw,noexec,nosuid,nodev,size=256m]`, `cap_drop: [ALL]`, `security_opt: [no-new-privileges:true]`, `pids_limit: 128`, `mem_limit: 1g`) so untrusted P2P media demuxing in `ffmpeg` runs inside an immutable, unprivileged container.
 
 Build and start:
 ```bash

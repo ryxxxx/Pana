@@ -30,15 +30,20 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Album
+import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.Pause
@@ -68,6 +73,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -154,24 +162,43 @@ fun PanaArtwork(
 fun PanaTopHeader(
     title: String,
     modifier: Modifier = Modifier,
+    onBack: (() -> Unit)? = null,
     trailing: (@Composable () -> Unit)? = null
 ) {
     val colors = LocalPanaColors.current
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 14.dp)
-            .height(38.dp),
+            .padding(start = if (onBack != null) 8.dp else 20.dp, end = 20.dp, top = 16.dp, bottom = 14.dp)
+            .heightIn(min = 38.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Text(
-            text = title,
-            color = colors.text,
-            fontSize = 26.sp,
-            fontWeight = FontWeight.Bold,
-            letterSpacing = (-0.4).sp
-        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.weight(1f)
+        ) {
+            if (onBack != null) {
+                IconButton(onClick = onBack, modifier = Modifier.size(40.dp)) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                        contentDescription = stringResource(R.string.cd_back),
+                        tint = colors.text,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+                Spacer(Modifier.width(4.dp))
+            }
+            Text(
+                text = title,
+                color = colors.text,
+                fontSize = 26.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = (-0.4).sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
         if (trailing != null) {
             trailing()
         }
@@ -201,6 +228,7 @@ fun PanaCarouselCard(
     subtitle: String,
     coverUrl: String?,
     isDownloaded: Boolean = false,
+    isFavouritesTile: Boolean = false,
     badgeText: String? = null,
     onClick: () -> Unit,
     onLongClick: (() -> Unit)? = null
@@ -223,7 +251,25 @@ fun PanaCarouselCard(
             )
     ) {
         Box {
-            PanaArtwork(coverUrl = coverUrl, size = 142.dp, cornerRadius = 12.dp)
+            if (isFavouritesTile) {
+                Box(
+                    modifier = Modifier
+                        .size(142.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(colors.accentSoft)
+                        .border(1.dp, colors.accent.copy(alpha = 0.45f), RoundedCornerShape(12.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Favorite,
+                        contentDescription = null,
+                        tint = colors.accent,
+                        modifier = Modifier.size(44.dp)
+                    )
+                }
+            } else {
+                PanaArtwork(coverUrl = coverUrl, size = 142.dp, cornerRadius = 12.dp)
+            }
             if (isDownloaded) {
                 Box(
                     modifier = Modifier
@@ -270,10 +316,7 @@ fun PanaCarouselCard(
 
 /**
  * Unified interactive vertical list item used across Library, Playlists, Albums,
- * Search, and Queue:
- * - Zero velocity-fling misfires: triggers ONLY when dragged past the explicit 96dp arm threshold.
- * - Unmistakable visual + haptic cue: muted gray when unarmed -> illuminates with accent & pops
- *   icon scale + haptic tick the instant the action is armed.
+ * Search, and Queue with haptic threshold arming and TalkBack custom accessibility actions.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -288,6 +331,7 @@ fun PanaInteractiveRow(
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
+    val moreOptionsLabel = stringResource(R.string.cd_more_options)
 
     val armThresholdPx = with(density) { 96.dp.toPx() }
     val maxDragPx = with(density) { 132.dp.toPx() }
@@ -303,7 +347,6 @@ fun PanaInteractiveRow(
     }
     val isArmed = activeSpec != null && abs(currentOffset) >= armThresholdPx
 
-    // Crisp single haptic tick the exact moment thumb crosses into armed state
     LaunchedEffect(isArmed) {
         if (isArmed && !wasArmed) {
             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -339,7 +382,6 @@ fun PanaInteractiveRow(
         scope.launch {
             val minBound = if (swipeLeft != null) -maxDragPx else 0f
             val maxBound = if (swipeRight != null) maxDragPx else 0f
-            // Gentle resistance once past the arming threshold
             val resistedDelta = if (abs(offsetX.value) >= armThresholdPx) delta * 0.35f else delta
             val next = (offsetX.value + resistedDelta).coerceIn(minBound, maxBound)
             offsetX.snapTo(next)
@@ -351,7 +393,6 @@ fun PanaInteractiveRow(
             .fillMaxWidth()
             .background(revealBg)
     ) {
-        // Revealed background action cue (Unarmed = muted, Armed = illuminated + scaled)
         if (activeSpec != null) {
             val isRight = currentOffset > 0f
             Row(
@@ -387,12 +428,22 @@ fun PanaInteractiveRow(
             }
         }
 
-        // Foreground draggable content row
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .offset { IntOffset(offsetX.value.roundToInt(), 0) }
                 .background(colors.bg)
+                .semantics {
+                    customActions = buildList {
+                        swipeRight?.let { spec ->
+                            add(CustomAccessibilityAction(spec.label) { spec.onTrigger(); true })
+                        }
+                        swipeLeft?.let { spec ->
+                            add(CustomAccessibilityAction(spec.label) { spec.onTrigger(); true })
+                        }
+                        add(CustomAccessibilityAction(moreOptionsLabel) { onLongClick(); true })
+                    }
+                }
                 .draggable(
                     state = dragState,
                     orientation = Orientation.Horizontal,
@@ -464,10 +515,11 @@ fun PanaActionSheet(
                         )
                         .clickable(enabled = false) {}
                 ) {
-                    // navigationBarsPadding lives INSIDE the sheet so its surface extends edge-to-edge behind the gesture pill
                     Column(
                         modifier = Modifier
                             .navigationBarsPadding()
+                            .heightIn(max = 520.dp)
+                            .verticalScroll(rememberScrollState())
                             .padding(horizontal = 20.dp, vertical = 18.dp)
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -493,7 +545,7 @@ fun PanaActionSheet(
                                         onDismiss()
                                         action.onClick()
                                     }
-                                    .padding(vertical = 13.dp, horizontal = 6.dp),
+                                    .padding(vertical = 12.dp, horizontal = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(14.dp)
                             ) {
@@ -640,7 +692,6 @@ fun PanaFloatingBottomChrome(
             }
         }
 
-        // Floating Round Capsule 3-Tab Bar (tight vertical padding, large 25dp icons)
         Surface(
             shape = CircleShape,
             color = colors.chrome.copy(alpha = 0.96f),

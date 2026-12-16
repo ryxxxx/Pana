@@ -1,0 +1,145 @@
+name: CI & Security Assurance
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  # Weekly Monday 05:00 UTC scan to catch newly disclosed FFmpeg, Debian, NuGet, or Maven CVEs
+  schedule:
+    - cron: "0 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  server-test-and-audit:
+    name: .NET 10 Tests & NuGet Vulnerability Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Restore solution
+        run: dotnet restore server/Pana.slnx
+
+      - name: Fail on vulnerable NuGet dependencies (direct & transitive)
+        run: |
+          AUDIT_OUTPUT=$(dotnet list server/Pana.slnx package --vulnerable --include-transitive)
+          echo "$AUDIT_OUTPUT"
+          if echo "$AUDIT_OUTPUT" | grep -q "has the following vulnerable packages"; then
+            echo "::error::Vulnerable NuGet package(s) detected!"
+            exit 1
+          fi
+
+      - name: Build server & Jellyfin plugin (Release)
+        run: dotnet build server/Pana.slnx -c Release --no-restore -warnaserror
+
+      - name: Run unit & end-to-end HTTP proxy/RBAC security integration tests
+        run: dotnet test server/Pana.slnx -c Release --no-build --verbosity normal
+
+  android-test-and-lint:
+    name: Android Unit Tests, Security Lint & R8 Release Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Temurin JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+
+      - name: Run unit tests, security Lint, and R8 release minification
+        run: |
+          chmod +x android/gradlew
+          ./android/gradlew -p android \
+            :core:network:test \
+            :core:offline:test \
+            :app-mobile:lintRelease \
+            :app-mobile:assembleRelease
+
+  container-trivy-scan:
+    name: Docker Build & Trivy CVE Scan (FFmpeg / OS / Runtime)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build private pana container image
+        run: docker build -t pana:ci-scan -f server/src/Pana.Server/Dockerfile server
+
+      - name: Verify container runs as non-root UID
+        run: |
+          CONTAINER_USER=$(docker inspect --format='{{.Config.User}}' pana:ci-scan)
+          echo "Configured container user: $CONTAINER_USER"
+          if [ -z "$CONTAINER_USER" ] || [ "$CONTAINER_USER" = "root" ] || [ "$CONTAINER_USER" = "0" ]; then
+            echo "::error::Container image must not run as root!"
+            exit 1
+          fi
+
+      - name: Scan container image with Trivy (HIGH & CRITICAL fixable CVEs)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: pana:ci-scan
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: HIGH,CRITICAL
+
+  codeql-sast:
+    name: CodeQL Static Security Analysis (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: csharp
+          - language: java-kotlin
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        if: matrix.language == 'csharp'
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Setup Temurin JDK 21
+        if: matrix.language == 'java-kotlin'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: ${{ matrix.language }}
+          queries: security-extended
+
+      - name: Build C# targets for CodeQL
+        if: matrix.language == 'csharp'
+        run: dotnet build server/Pana.slnx -c Release
+
+      - name: Build Kotlin/Android targets for CodeQL
+        if: matrix.language == 'java-kotlin'
+        run: |
+          chmod +x android/gradlew
+          ./android/gradlew -p android :app-mobile:assembleDebug
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v3
+        with:
+          category: "/language:${{ matrix.language }}"

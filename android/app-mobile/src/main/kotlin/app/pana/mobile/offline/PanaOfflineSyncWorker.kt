@@ -30,6 +30,7 @@ import app.pana.core.network.PanaApiClient
 import app.pana.core.offline.AtomicOfflinePlanner
 import app.pana.core.offline.OfflineCollectionUnit
 import app.pana.core.offline.OfflineTrackSize
+import app.pana.core.playback.SecureSessionStore
 import app.pana.mobile.R
 import coil3.SingletonImageLoader
 import coil3.request.CachePolicy
@@ -37,17 +38,17 @@ import coil3.request.ImageRequest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.util.concurrent.TimeUnit
 
 /**
- * Background WorkManager sync worker enforcing Pana's 2-mode offline model:
- * - [OfflineDownloadMode.EVERYTHING]: Favourites pinned first, then whole playlists -> albums up to slider limit.
- * - [OfflineDownloadMode.FAVOURITES_ONLY]: Downloads only favourited playlists, favourited albums,
- *   and the Smart Favourites playlist (individually favourited songs).
+ * Background WorkManager sync worker enforcing Pana's atomic whole-unit offline model:
+ * - Explicitly downloaded collections and Favourites are always pinned first.
+ * - In [OfflineDownloadMode.EVERYTHING], remaining whole playlists -> albums fill up to the storage cap.
+ * - Sanitizes track IDs for filesystem safety, uses origin-scoped auth headers, and caches synced lyrics.
  */
 class PanaOfflineSyncWorker(
     appContext: Context,
@@ -55,35 +56,37 @@ class PanaOfflineSyncWorker(
 ) : CoroutineWorker(appContext, params) {
 
     private val json = Json { ignoreUnknownKeys = true }
-    private val http = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .build()
+    private val http = PanaApiClient.buildHardenedHttpClient(
+        connectTimeoutSec = 15,
+        readTimeoutSec = 60,
+        requireHttpsProvider = { SecureSessionStore.isHttpsRequiredEverywhere(appContext) }
+    )
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
+        val session = SecureSessionStore.readSession(applicationContext) ?: return@withContext Result.success()
         val prefs = applicationContext.getSharedPreferences("pana_prefs", Context.MODE_PRIVATE)
-        val sessionRaw = prefs.getString("jellyfin_session", null) ?: return@withContext Result.success()
-        val session = runCatching { json.decodeFromString<JellyfinSession>(sessionRaw) }.getOrNull()
-            ?: return@withContext Result.success()
 
         val config = prefs.getString("offline_config", null)?.let { raw ->
             runCatching { json.decodeFromString<OfflineAudioConfig>(raw) }.getOrNull()
         } ?: OfflineAudioConfig()
+
+        val explicitIds = prefs.getStringSet("explicit_download_ids", emptySet()).orEmpty()
 
         val db = PanaDatabase.getInstance(applicationContext)
         val dao = db.panaDao()
         val api = PanaApiClient(http)
 
         val offlineDir = File(applicationContext.filesDir, "offline_audio").apply { mkdirs() }
+        val canonicalOfflineRoot = offlineDir.canonicalFile
         val downloadEverything = config.downloadMode == OfflineDownloadMode.EVERYTHING
 
-        // 1. Hydrate Smart Favourites + any eligible collections whose tracks aren't cached in Room yet
+        // 1. Hydrate Smart Favourites + eligible collections whose tracks aren't cached in Room yet
         val collections = dao.getAllCollections()
         val existingTracksById = dao.getAllTracks().associateBy { it.id }.toMutableMap()
 
         for (col in collections) {
-            val isFavOrSmart = col.isFavorite || col.id == SMART_FAVOURITES_PLAYLIST_ID
-            if (!isFavOrSmart && !downloadEverything) continue
+            val isExplicitOrFav = col.isExplicitlyDownloaded || col.id in explicitIds || col.isFavorite || col.id == SMART_FAVOURITES_PLAYLIST_ID
+            if (!isExplicitOrFav && !downloadEverything) continue
             val existingForCol = dao.getTracksForCollection(col.id)
             if (existingForCol.isEmpty() && col.ownedTrackCount > 0) {
                 val fetchResult = if (col.id == SMART_FAVOURITES_PLAYLIST_ID) {
@@ -103,7 +106,7 @@ class PanaOfflineSyncWorker(
             }
         }
 
-        // 2. Build atomic offline units according to the 2-mode download rule
+        // 2. Build atomic offline units according to explicit downloads + download mode
         val crossRefs = dao.getAllCrossRefs().groupBy { it.collectionId }
         val units = collections.map { col ->
             val colTracks = crossRefs[col.id].orEmpty()
@@ -111,12 +114,15 @@ class PanaOfflineSyncWorker(
                 .filter { it.isAvailableOnJellyfin }
                 .map { OfflineTrackSize(it.id, it.estimatedSizeBytes.coerceAtLeast(1_000_000L)) }
 
-            val isPinnedFavourite = col.isFavorite || col.id == SMART_FAVOURITES_PLAYLIST_ID
+            val isPinnedUnit = col.isExplicitlyDownloaded ||
+                col.id in explicitIds ||
+                col.isFavorite ||
+                col.id == SMART_FAVOURITES_PLAYLIST_ID
 
             OfflineCollectionUnit(
                 id = col.id,
                 kind = col.toDomain().kind,
-                isExplicitlyDownloaded = isPinnedFavourite,
+                isExplicitlyDownloaded = isPinnedUnit,
                 lastAccessedEpochMs = col.lastAccessedEpochMs,
                 tracks = colTracks
             )
@@ -141,25 +147,28 @@ class PanaOfflineSyncWorker(
             }
         }
 
-        // 3. Evict tracks belonging solely to evicted collections
+        // 3. Evict tracks belonging solely to evicted collections (and any cached lyrics sidecars)
         for (trackId in plan.tracksToDeleteFromDisk) {
             val entity = existingTracksById[trackId]
             entity?.localFilePath?.let { path ->
-                runCatching { File(path).delete() }
+                runCatching {
+                    val f = File(path)
+                    if (f.canonicalFile.parentFile == canonicalOfflineRoot) {
+                        f.delete()
+                    }
+                }
             }
+            val safeBase = PanaApiClient.safeOfflineBaseName(trackId)
+            runCatching { File(offlineDir, "$safeBase.lyrics.json").delete() }
             dao.clearTrackLocalFile(trackId)
         }
 
         // 4. Pre-warm cover art into Coil disk cache for offline collections
-        val retainedCollectionIds = collections
-            .filter { it.isFavorite || it.id == SMART_FAVOURITES_PLAYLIST_ID || it.id in plan.autoCachedCollectionIds }
-            .map { it.id }
-            .toSet()
-
+        val retainedCollectionIds = plan.explicitlyPinnedCollectionIds + plan.autoCachedCollectionIds
         val imageLoader = SingletonImageLoader.get(applicationContext)
         for (col in collections) {
             if (col.id !in retainedCollectionIds) continue
-            val url = col.coverUrl ?: continue
+            val url = PanaApiClient.scrubUrlApiKey(col.coverUrl) ?: continue
             runCatching {
                 val imgReq = ImageRequest.Builder(applicationContext)
                     .data(url)
@@ -170,7 +179,7 @@ class PanaOfflineSyncWorker(
             }
         }
 
-        // 5. Download missing retained tracks atomically (.tmp -> .opus) with live progress + notification
+        // 5. Download missing retained tracks atomically (.tmp -> .opus) + offline lyrics sidecars
         val missingTrackIds = plan.retainedTrackIds.filter { trackId ->
             val entity = existingTracksById[trackId]
             entity != null && (entity.localFilePath.isNullOrBlank() || !File(entity.localFilePath!!).exists())
@@ -209,14 +218,30 @@ class PanaOfflineSyncWorker(
                 transcodeBitrateKbps = config.clientTranscodeBitrateKbps
             )
 
-            val targetFile = File(offlineDir, "${entity.id}.opus")
-            val tempFile = File(offlineDir, "${entity.id}.opus.tmp")
+            val safeBase = PanaApiClient.safeOfflineBaseName(entity.id)
+            val targetFile = File(offlineDir, "$safeBase.opus")
+            val tempFile = File(offlineDir, "$safeBase.opus.tmp")
+
+            if (targetFile.canonicalFile.parentFile != canonicalOfflineRoot ||
+                tempFile.canonicalFile.parentFile != canonicalOfflineRoot
+            ) {
+                continue
+            }
 
             val ok = downloadToFile(session, downloadUrl, tempFile)
             if (ok && tempFile.exists() && tempFile.length() > 0L) {
                 if (targetFile.exists()) targetFile.delete()
                 if (tempFile.renameTo(targetFile)) {
                     dao.updateTrackLocalFile(entity.id, targetFile.absolutePath, targetFile.length())
+                    // Best-effort offline lyrics caching
+                    val lyricsFile = File(offlineDir, "$safeBase.lyrics.json")
+                    if (!lyricsFile.exists()) {
+                        runCatching {
+                            api.fetchTrackLyrics(session, entity.toDomain()).onSuccess { lyrics ->
+                                lyricsFile.writeText(json.encodeToString(lyrics))
+                            }
+                        }
+                    }
                 }
             } else {
                 tempFile.delete()
@@ -264,6 +289,7 @@ class PanaOfflineSyncWorker(
     }
 
     private fun downloadToFile(session: JellyfinSession, url: String, destination: File): Boolean {
+        if (!PanaApiClient.isSameOrigin(url, session.serverUrl)) return false
         return runCatching {
             val req = Request.Builder()
                 .url(url)

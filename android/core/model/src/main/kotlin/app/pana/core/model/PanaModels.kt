@@ -17,6 +17,14 @@ enum class OfflineDownloadMode {
 }
 
 @Serializable
+enum class AcquisitionKind {
+    SINGLE_TRACK,
+    FULL_ALBUM,
+    MISSING_ALBUM_TRACKS,
+    PLAYLIST_MISSING_TRACKS
+}
+
+@Serializable
 enum class AcquisitionState {
     NOT_REQUESTED,
     QUEUED,
@@ -35,9 +43,12 @@ data class Track(
     val artist: String,
     val albumTitle: String,
     val albumId: String? = null,
+    val artists: List<String> = emptyList(),
     val discNumber: Int = 1,
     val trackNumber: Int = 1,
     val durationMs: Long = 0L,
+    val releaseYear: Int? = null,
+    val isrc: String? = null,
     val coverUrl: String? = null,
     val streamUrl: String? = null,
     val localFilePath: String? = null,
@@ -49,7 +60,13 @@ data class Track(
     val musicBrainzRecordingId: String? = null,
     val musicBrainzReleaseGroupId: String? = null,
     val playlistItemId: String? = null
-)
+) {
+    val allArtists: List<String>
+        get() = if (artists.isNotEmpty()) artists
+        else artist.split(", ", " & ", " feat. ", " ft. ")
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+}
 
 @Serializable
 data class MusicCollection(
@@ -61,6 +78,7 @@ data class MusicCollection(
     val releaseYear: Int? = null,
     val coverUrl: String? = null,
     val musicBrainzReleaseGroupId: String? = null,
+    val musicBrainzReleaseId: String? = null,
     val totalTrackCount: Int,
     val ownedTrackCount: Int,
     val isPinned: Boolean = false,
@@ -85,7 +103,80 @@ data class OfflineAudioConfig(
     val maxUnpinnedStorageGb: Int = 24,
     val preferDirectPlayServerOpus: Boolean = true,
     val clientTranscodeBitrateKbps: Int = 160,
-    val wifiOnly: Boolean = true
+    val wifiOnly: Boolean = true,
+    val softTransitions: Boolean = true
+)
+
+@Serializable
+data class ServerAudioSettings(
+    val targetCodec: String = "opus",
+    val targetBitrateKbps: Int = 160,
+    val keepOriginalLossless: Boolean = false
+)
+
+@Serializable
+data class LyricLine(
+    val startMs: Long? = null,
+    val text: String
+)
+
+@Serializable
+data class TrackLyrics(
+    val source: String,
+    val isSynced: Boolean,
+    val lines: List<LyricLine>
+)
+
+@Serializable
+data class AlbumEdition(
+    val releaseId: String,
+    val releaseGroupId: String,
+    val title: String,
+    val disambiguation: String? = null,
+    val country: String? = null,
+    val releaseYear: Int? = null,
+    val formatSummary: String,
+    val trackCount: Int,
+    val isOfficial: Boolean = true
+)
+
+@Serializable
+data class SlskdCandidateFile(
+    val username: String,
+    val filename: String,
+    val sizeBytes: Long,
+    val bitRate: Int? = null,
+    val lengthSeconds: Int? = null,
+    val score: Int,
+    val hasFreeSlot: Boolean = false,
+    val uploadSpeed: Long = 0L
+)
+
+@Serializable
+data class SlskdFolderCandidate(
+    val username: String,
+    val directory: String,
+    val fileCount: Int,
+    val formatSummary: String,
+    val folderScore: Int,
+    val hasFreeSlot: Boolean = false,
+    val files: List<SlskdCandidateFile> = emptyList()
+)
+
+@Serializable
+data class SlskdCandidateResults(
+    val query: String,
+    val trackCandidates: List<SlskdCandidateFile> = emptyList(),
+    val albumFolders: List<SlskdFolderCandidate> = emptyList()
+)
+
+@Serializable
+data class ArtistProfile(
+    val id: String? = null,
+    val name: String,
+    val overview: String? = null,
+    val imageUrl: String? = null,
+    val genres: List<String> = emptyList()
 )
 
 @Serializable
@@ -107,12 +198,14 @@ data class ImportedPlaylistPreview(
     val totalTracks: Int,
     val matchedCount: Int,
     val missingCount: Int,
-    val tracks: List<Track>
+    val tracks: List<Track>,
+    val jellyfinPlaylistId: String? = null
 )
 
 @Serializable
 data class AcquisitionJob(
     val jobId: String,
+    val kind: AcquisitionKind = AcquisitionKind.SINGLE_TRACK,
     val displayTitle: String,
     val displayArtist: String,
     val state: AcquisitionState,
@@ -128,5 +221,6 @@ data class JellyfinSession(
     val username: String,
     val accessToken: String,
     val serverName: String = "Jellyfin",
-    val panaConnectAvailable: Boolean = false
+    val panaConnectAvailable: Boolean = false,
+    val isAdmin: Boolean = false
 )

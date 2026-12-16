@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text;
+using Jellyfin.Plugin.PanaConnect.Api;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Pana.Contracts;
@@ -64,23 +65,107 @@ public sealed class PanaServerCoreTests
     }
 
     [Fact]
-    public void AudioTranscoder_BuildsConfigurableOpus160FfmpegCommand()
+    public void AudioTranscoder_BuildsIsolatedArgumentListWithProtocolWhitelist()
     {
-        var args = AudioTranscoderService.BuildFfmpegArgs(
-            "/downloads/song.flac",
+        var argList = AudioTranscoderService.BuildFfmpegArgumentList(
+            "/downloads/song\" -f lavfi.flac",
             "/music/song.opus",
             new PanaAudioSettingsDto("opus", 160, false));
 
-        Assert.Contains("-c:a libopus", args);
-        Assert.Contains("-b:a 160k", args);
-        Assert.Contains("-vbr on", args);
+        Assert.Contains("-protocol_whitelist", argList);
+        Assert.Contains("file,pipe", argList);
+        Assert.Contains("file:/downloads/song\" -f lavfi.flac", argList);
+        Assert.Contains("libopus", argList);
+        Assert.Contains("160k", argList);
+        Assert.DoesNotContain("-f", argList);
     }
 
     [Fact]
-    public void PlaylistParser_ExtractsSpotifyEmbedTracksAndDetectsPlatforms()
+    public void Security_SanitizePathSegmentAndContainment_BlockLinuxTraversalAndQuotes()
+    {
+        Assert.Equal("Unknown", AudioTranscoderService.SanitizePathSegment(".."));
+        Assert.Equal("Unknown", AudioTranscoderService.SanitizePathSegment("."));
+        Assert.Equal("Unknown", AudioTranscoderService.SanitizePathSegment("..."));
+
+        var quoteCleaned = AudioTranscoderService.SanitizePathSegment("Track\" -o /etc/passwd");
+        Assert.DoesNotContain("\"", quoteCleaned);
+        Assert.DoesNotContain("/", quoteCleaned);
+
+        var root = Path.Combine(Path.GetTempPath(), "pana_root_check");
+        Assert.Throws<InvalidOperationException>(() =>
+            AudioTranscoderService.EnsurePathWithinRoot(root, Path.Combine(root, "..", "outside.opus")));
+    }
+
+    [Fact]
+    public void Security_SlskdLocateDownloadedFile_BlocksTraversalAndWildcards()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"pana_dl_{Guid.NewGuid():N}");
+        var siblingSecret = Path.Combine(Path.GetTempPath(), $"pana_secret_{Guid.NewGuid():N}.flac");
+        Directory.CreateDirectory(tempRoot);
+        var validSub = Path.Combine(tempRoot, "AlbumDir");
+        Directory.CreateDirectory(validSub);
+        var validFile = Path.Combine(validSub, "01 - Valid.flac");
+        File.WriteAllText(validFile, "audio");
+        File.WriteAllText(siblingSecret, "secret");
+
+        try
+        {
+            // Wildcard `*` must NOT match 01 - Valid.flac
+            Assert.Null(SlskdClient.LocateDownloadedFile(tempRoot, "AlbumDir/*.flac"));
+            // Parent traversal `..` must NOT escape downloadsRoot
+            Assert.Null(SlskdClient.LocateDownloadedFile(tempRoot, $"../{Path.GetFileName(siblingSecret)}"));
+            // Legitimate peer file resolves cleanly
+            Assert.Equal(validFile, SlskdClient.LocateDownloadedFile(tempRoot, @"RemoteUser\AlbumDir\01 - Valid.flac"));
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true);
+            if (File.Exists(siblingSecret)) File.Delete(siblingSecret);
+        }
+    }
+
+    [Theory]
+    [InlineData("http://gluetun:5030/api/v0/application?x=music.apple.com/")]
+    [InlineData("https://169.254.169.254/latest/meta-data/?music.apple.com/")]
+    [InlineData("http://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M")]
+    [InlineData("https://open.spotify.com:8443/playlist/37i9dQZF1DXcBWIGoYBM5M")]
+    [InlineData("https://user:pass@music.apple.com/us/playlist/replay/pl.u-123")]
+    [InlineData("https://evil-spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M")]
+    public void Security_PlaylistUriValidator_RejectsSsrfAndCleartextUrls(string maliciousUrl)
+    {
+        Assert.False(PlaylistImportService.TryValidatePlaylistUri(maliciousUrl, out _, out _));
+        Assert.Equal("unknown", PlaylistImportService.DetectPlatform(maliciousUrl));
+    }
+
+    [Fact]
+    public void Security_PanaConnectRouteNormalizer_BlocksDotSegmentsAndEncodedSlashes()
+    {
+        Assert.False(PanaConnectController.TryNormalizeApiSubpath("search/../acquire/track", "/PanaConnect/search/../acquire/track", out _));
+        Assert.False(PanaConnectController.TryNormalizeApiSubpath("../../etc/passwd", "/PanaConnect/../../etc/passwd", out _));
+        Assert.False(PanaConnectController.TryNormalizeApiSubpath("acquire/track", "/PanaConnect/%2e%2e/acquire/track", out _));
+        Assert.False(PanaConnectController.TryNormalizeApiSubpath(@"search\..\acquire", @"/PanaConnect/search\..\acquire", out _));
+
+        Assert.True(PanaConnectController.TryNormalizeApiSubpath("/acquire/jobs/abc123", "/PanaConnect/acquire/jobs/abc123", out var clean));
+        Assert.Equal("acquire/jobs/abc123", clean);
+    }
+
+    [Fact]
+    public void Security_ConstantTimeSecretEquals_ValidatesAccurately()
+    {
+        Assert.True(PanaSecurity.ConstantTimeSecretEquals("super-secret-value-123", "super-secret-value-123"));
+        Assert.False(PanaSecurity.ConstantTimeSecretEquals("super-secret-value-123", "super-secret-value-124"));
+        Assert.False(PanaSecurity.ConstantTimeSecretEquals("", "super-secret-value-123"));
+        Assert.False(PanaSecurity.ConstantTimeSecretEquals(null, "super-secret-value-123"));
+    }
+
+    [Fact]
+    public void PlaylistParser_ExtractsMultiPlatformUrlsSpotifyEmbedAndM3u8()
     {
         Assert.Equal("spotify", PlaylistImportService.DetectPlatform("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"));
         Assert.Equal("apple_music", PlaylistImportService.DetectPlatform("https://music.apple.com/us/playlist/replay/pl.u-123"));
+        Assert.Equal("deezer", PlaylistImportService.DetectPlatform("https://www.deezer.com/en/playlist/908622995"));
+        Assert.Equal("youtube_music", PlaylistImportService.DetectPlatform("https://music.youtube.com/playlist?list=PL1234567890abcdef"));
+        Assert.Equal("tidal", PlaylistImportService.DetectPlatform("https://tidal.com/browse/playlist/11111111-2222-3333-4444-555555555555"));
 
         const string sampleEmbed = """
             <html><body>
@@ -99,6 +184,36 @@ public sealed class PanaServerCoreTests
         Assert.Equal("Night Drive", parsed.Name);
         Assert.Equal(2, parsed.Tracks.Count);
         Assert.Equal("Kavinsky", parsed.Tracks[1].Artist);
+
+        const string sampleM3u = """
+            #EXTM3U
+            #PLAYLIST:Late Night Synth
+            #EXTINF:243,M83 - Midnight City
+            /music/M83/Midnight City.opus
+            #EXTINF:258,Kavinsky - Nightcall
+            /music/Kavinsky/Nightcall.opus
+            """;
+        var m3u = PlaylistImportService.ParseM3uPlaylist(sampleM3u);
+        Assert.Equal("Late Night Synth", m3u.Name);
+        Assert.Equal(2, m3u.Tracks.Count);
+        Assert.Equal("M83", m3u.Tracks[0].Artist);
+        Assert.Equal("Midnight City", m3u.Tracks[0].Title);
+        Assert.Equal(243000, m3u.Tracks[0].DurationMs);
+    }
+
+    [Fact]
+    public void LyricsParser_ParsesSyncedLrcTimestampsCorrectly()
+    {
+        const string sampleLrc = """
+            [00:12.50]First line of verse
+            [01:05.080]Chorus hits here
+            """;
+        var lines = LyricsSyncService.ParseLrcLines(sampleLrc);
+        Assert.Equal(2, lines.Count);
+        Assert.Equal(12_500L, lines[0].StartMs);
+        Assert.Equal("First line of verse", lines[0].Text);
+        Assert.Equal(65_080L, lines[1].StartMs);
+        Assert.Equal("Chorus hits here", lines[1].Text);
     }
 
     [Fact]
@@ -187,7 +302,7 @@ public sealed class PanaServerCoreTests
     }
 
     [Fact]
-    public async Task AcquisitionWorker_FallsBackToSecondPeerWhenFirstRejects()
+    public async Task AcquisitionWorker_FallsBackToSecondPeerAndEnforcesPerUserOwnership()
     {
         var tempDb = Path.Combine(Path.GetTempPath(), $"pana_acq_{Guid.NewGuid():N}.db");
         try
@@ -207,7 +322,12 @@ public sealed class PanaServerCoreTests
             var jf = new StubJellyfinClient();
             var worker = new AcquisitionWorker(db, slskd, transcoder, jf, opts, NullLogger<AcquisitionWorker>.Instance);
 
-            var dto = await worker.EnqueueTrackAsync(new AcquireTrackRequest("Prayer to God", "Shellac", "1000 Hurts", 170000, null, null, null));
+            var dto = await worker.EnqueueTrackAsync(new AcquireTrackRequest("Prayer to God", "Shellac", "1000 Hurts", 170000, null, null, null, RequestedByUserId: "user-a"));
+
+            // Another non-admin user cannot delete user-a's job
+            await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+                worker.CancelOrDeleteJobAsync(dto.JobId, requestingUserId: "user-b", isAdmin: false));
+
             await worker.ProcessJobAsync(dto.JobId, CancellationToken.None);
 
             var finalJob = await db.GetJobAsync(dto.JobId);
@@ -215,6 +335,54 @@ public sealed class PanaServerCoreTests
             Assert.Equal(AcquisitionState.Completed, finalJob!.State);
             Assert.Equal(1, jf.RefreshCalls);
             Assert.Contains("peer_good", handler.EnqueuedUsers);
+
+            // Non-admin user-b clearing finished jobs must not wipe user-a's finished job
+            Assert.Equal(0, await db.ClearFinishedJobsForUserAsync("user-b", isAdmin: false));
+            Assert.NotNull(await db.GetJobAsync(dto.JobId));
+
+            // Owner user-a can clear their own finished job
+            Assert.Equal(1, await db.ClearFinishedJobsForUserAsync("user-a", isAdmin: false));
+            Assert.Null(await db.GetJobAsync(dto.JobId));
+        }
+        finally
+        {
+            if (File.Exists(tempDb)) File.Delete(tempDb);
+        }
+    }
+
+    [Fact]
+    public async Task AcquisitionWorker_DeduplicatesRetriesAlbumKindAndSupportsCacheReset()
+    {
+        var tempDb = Path.Combine(Path.GetTempPath(), $"pana_dedup_{Guid.NewGuid():N}.db");
+        try
+        {
+            var opts = Options.Create(new PanaOptions { Paths = new PathsOptions { DatabasePath = tempDb } });
+            var db = new PanaDatabase(opts);
+            await db.InitializeAsync();
+
+            var slskd = new SlskdClient(new HttpClient(new StubSlskdHandler()), opts, NullLogger<SlskdClient>.Instance);
+            var transcoder = new AudioTranscoderService(opts, NullLogger<AudioTranscoderService>.Instance);
+            var worker = new AcquisitionWorker(db, slskd, transcoder, new StubJellyfinClient(), opts, NullLogger<AcquisitionWorker>.Instance);
+
+            var albumJob = await worker.EnqueueAlbumAsync(new AcquireAlbumRequest("1000 Hurts", "Shellac", "rg-1000", null, RequestedByUserId: "user-a"));
+            Assert.Equal(AcquisitionKind.FullAlbum, albumJob.Kind);
+
+            await db.UpdateJobStateAsync(albumJob.JobId, AcquisitionState.Failed, 0, "Peer offline");
+            var retried = await worker.RetryJobAsync(albumJob.JobId, "user-a", isAdmin: false);
+            Assert.NotNull(retried);
+            Assert.Equal(AcquisitionKind.FullAlbum, retried!.Kind);
+            Assert.Equal(AcquisitionState.Queued, retried.State);
+
+            Assert.True(await worker.CancelOrDeleteJobAsync(albumJob.JobId, requestingUserId: "user-a", isAdmin: false));
+            Assert.Null(await db.GetJobAsync(albumJob.JobId));
+
+            var album = new CachedAlbumRecord(
+                PanaDatabase.BuildAlbumCacheKey("Shellac", "1000 Hurts"),
+                "rg-1000", "rel-1000", "1000 Hurts", "Shellac", 2000, null, [], DateTimeOffset.UtcNow);
+            await db.UpsertCachedAlbumAsync(album);
+            var deleted = await db.DeleteCachedAlbumAsync("rg-1000", "Shellac", "1000 Hurts");
+            Assert.Equal(1, deleted);
+            Assert.Null(await db.GetCachedAlbumAsync("rg-1000", "Shellac", "1000 Hurts"));
         }
         finally
         {
@@ -228,6 +396,9 @@ public sealed class PanaServerCoreTests
         public int RefreshCalls { get; private set; }
         public Task<IReadOnlyList<JellyfinOwnedTrack>> GetAlbumTracksAsync(string jellyfinAlbumId, CancellationToken ct = default) => Task.FromResult<IReadOnlyList<JellyfinOwnedTrack>>([]);
         public Task<IReadOnlyList<JellyfinOwnedTrack>> SearchOwnedTracksAsync(string query, CancellationToken ct = default) => Task.FromResult<IReadOnlyList<JellyfinOwnedTrack>>([]);
+        public Task<IReadOnlyList<JellyfinOwnedAlbumSummary>> ListOwnedAlbumsAsync(int limit, CancellationToken ct = default) => Task.FromResult<IReadOnlyList<JellyfinOwnedAlbumSummary>>([]);
+        public Task<string?> CreatePlaylistAsync(string name, string? userId, IReadOnlyList<string> itemIds, CancellationToken ct = default) => Task.FromResult<string?>("jf-pl-1");
+        public Task<bool> AddItemsToPlaylistAsync(string playlistId, string? userId, IReadOnlyList<string> itemIds, CancellationToken ct = default) => Task.FromResult(true);
         public Task TriggerLibraryRefreshAsync(string? folderPath = null, CancellationToken ct = default) { RefreshCalls++; return Task.CompletedTask; }
     }
 

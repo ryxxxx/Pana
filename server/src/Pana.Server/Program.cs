@@ -1,3 +1,6 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading.RateLimiting;
 using Microsoft.Extensions.Options;
 using Pana.Contracts;
 using Pana.Server.Configuration;
@@ -12,27 +15,65 @@ builder.Services.AddHttpClient<IJellyfinClient, JellyfinClient>();
 builder.Services.AddHttpClient<RateLimitedMusicBrainzClient>();
 builder.Services.AddHttpClient<UniversalCatalogSearchService>();
 builder.Services.AddHttpClient<SlskdClient>();
-builder.Services.AddHttpClient<PlaylistImportService>();
+builder.Services.AddHttpClient<LyricsSyncService>();
+builder.Services.AddHttpClient<PlaylistImportService>()
+    .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+    {
+        // Redirects are manually validated against the HTTPS host allowlist to block SSRF
+        AllowAutoRedirect = false,
+        ConnectTimeout = TimeSpan.FromSeconds(8)
+    });
 builder.Services.AddSingleton<PartialAlbumService>();
 builder.Services.AddSingleton<AudioTranscoderService>();
 builder.Services.AddSingleton<AcquisitionWorker>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<AcquisitionWorker>());
+builder.Services.AddHostedService<LibraryBackfillWorker>();
+
+builder.Services.AddRateLimiter(limiter =>
+{
+    limiter.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    limiter.AddPolicy("mutations", ctx =>
+    {
+        var userKey = ctx.Request.Headers["X-Jellyfin-User-Id"].FirstOrDefault()
+            ?? ctx.Connection.RemoteIpAddress?.ToString()
+            ?? "anon";
+        return RateLimitPartition.GetFixedWindowLimiter(
+            userKey,
+            _ => new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = 30,
+                Window = TimeSpan.FromMinutes(1),
+                QueueLimit = 0
+            });
+    });
+});
 
 var app = builder.Build();
 
 // Initialize SQLite schema on startup
 await app.Services.GetRequiredService<PanaDatabase>().InitializeAsync();
 
-// Enforce shared internal secret so only Jellyfin's Pana Connect plugin can invoke /api/v1/*
+// Enforce shared internal secret (fail-closed) using constant-time SHA-256 comparison
 app.Use(async (context, next) =>
 {
     if (context.Request.Path.StartsWithSegments("/api/v1"))
     {
         var opts = context.RequestServices.GetRequiredService<IOptions<PanaOptions>>().Value;
-        if (!string.IsNullOrWhiteSpace(opts.InternalApiSecret))
+        var env = context.RequestServices.GetRequiredService<IHostEnvironment>();
+
+        if (string.IsNullOrWhiteSpace(opts.InternalApiSecret))
+        {
+            if (!(env.IsDevelopment() && opts.AllowUnauthenticatedDev))
+            {
+                context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+                await context.Response.WriteAsJsonAsync(new { error = "PANA__InternalApiSecret must be configured." });
+                return;
+            }
+        }
+        else
         {
             var supplied = context.Request.Headers["X-Pana-Internal-Secret"].FirstOrDefault();
-            if (!string.Equals(supplied, opts.InternalApiSecret, StringComparison.Ordinal))
+            if (!PanaSecurity.ConstantTimeSecretEquals(supplied, opts.InternalApiSecret))
             {
                 context.Response.StatusCode = StatusCodes.Status401Unauthorized;
                 await context.Response.WriteAsJsonAsync(new { error = "Invalid or missing X-Pana-Internal-Secret." });
@@ -42,6 +83,8 @@ app.Use(async (context, next) =>
     }
     await next();
 });
+
+app.UseRateLimiter();
 
 var api = app.MapGroup("/api/v1");
 
@@ -53,8 +96,7 @@ api.MapGet("/health", async (
 {
     var audio = await db.GetAudioSettingsAsync(opts.Value.Audio, ct);
     var cachedAlbums = await db.GetCachedAlbumCountAsync(ct);
-    var jobs = await db.ListJobsAsync(100, ct);
-    var activeJobs = jobs.Count(j => j.State is not AcquisitionState.Completed and not AcquisitionState.Failed);
+    var unfinished = await db.ListUnfinishedJobsAsync(ct);
 
     return Results.Ok(new PanaHealthDto(
         Service: "pana",
@@ -63,7 +105,7 @@ api.MapGet("/health", async (
         SlskdReachable: await slskd.CheckHealthAsync(ct),
         AudioDefaults: audio,
         CachedAlbumsCount: cachedAlbums,
-        ActiveJobsCount: activeJobs
+        ActiveJobsCount: unfinished.Count
     ));
 });
 
@@ -82,58 +124,216 @@ api.MapGet("/albums/partial", async (
     string? mbReleaseGroupId,
     string? artist,
     string? album,
+    string? preferredReleaseId,
     PartialAlbumService partialAlbums,
     CancellationToken ct) =>
 {
-    var resolved = await partialAlbums.ResolvePartialAlbumAsync(jellyfinAlbumId, mbReleaseGroupId, artist, album, ct);
+    var resolved = await partialAlbums.ResolvePartialAlbumAsync(
+        jellyfinAlbumId, mbReleaseGroupId, artist, album, ct, preferredReleaseId);
     return resolved is null ? Results.NotFound(new { error = "Album could not be resolved." }) : Results.Ok(resolved);
 });
+
+api.MapGet("/albums/editions", async (
+    string? mbReleaseGroupId,
+    string? artist,
+    string? album,
+    RateLimitedMusicBrainzClient mb,
+    CancellationToken ct) =>
+{
+    var editions = await mb.ListAlbumEditionsAsync(mbReleaseGroupId, artist, album, ct);
+    return Results.Ok(editions);
+});
+
+api.MapGet("/lyrics", async (
+    string title,
+    string artist,
+    string? album,
+    int? durationMs,
+    LyricsSyncService lyrics,
+    CancellationToken ct) =>
+{
+    var found = await lyrics.FetchStructuredLyricsAsync(title, artist, album, durationMs, ct);
+    return found is null ? Results.NotFound(new { error = "Lyrics not found." }) : Results.Ok(found);
+});
+
+api.MapGet("/acquire/candidates", async (
+    string q,
+    int? durationMs,
+    int? expectedTracks,
+    HttpContext ctx,
+    IOptions<PanaOptions> opts,
+    SlskdClient slskd,
+    CancellationToken ct) =>
+{
+    if (!PanaSecurity.IsAcquisitionAllowed(ctx, opts.Value))
+        return Results.StatusCode(StatusCodes.Status403Forbidden);
+
+    var response = await slskd.SearchInteractiveCandidatesAsync(q, durationMs, expectedTracks, ct);
+    return Results.Ok(response);
+}).RequireRateLimiting("mutations");
 
 api.MapPost("/acquire/track", async (
     AcquireTrackRequest request,
     HttpContext ctx,
+    IOptions<PanaOptions> opts,
     AcquisitionWorker worker,
     CancellationToken ct) =>
 {
-    var userId = ctx.Request.Headers["X-Jellyfin-User-Id"].FirstOrDefault() ?? request.RequestedByUserId;
+    if (!PanaSecurity.IsAcquisitionAllowed(ctx, opts.Value))
+        return Results.StatusCode(StatusCodes.Status403Forbidden);
+
+    var userId = PanaSecurity.GetTrustedUserId(ctx);
     var job = await worker.EnqueueTrackAsync(request with { RequestedByUserId = userId }, ct);
     return Results.Accepted($"/api/v1/acquire/jobs/{job.JobId}", job);
-});
+}).RequireRateLimiting("mutations");
 
 api.MapPost("/acquire/album", async (
     AcquireAlbumRequest request,
     HttpContext ctx,
+    IOptions<PanaOptions> opts,
     AcquisitionWorker worker,
     CancellationToken ct) =>
 {
-    var userId = ctx.Request.Headers["X-Jellyfin-User-Id"].FirstOrDefault() ?? request.RequestedByUserId;
+    if (!PanaSecurity.IsAcquisitionAllowed(ctx, opts.Value))
+        return Results.StatusCode(StatusCodes.Status403Forbidden);
+
+    var userId = PanaSecurity.GetTrustedUserId(ctx);
     var job = await worker.EnqueueAlbumAsync(request with { RequestedByUserId = userId }, ct);
     return Results.Accepted($"/api/v1/acquire/jobs/{job.JobId}", job);
-});
+}).RequireRateLimiting("mutations");
 
-api.MapGet("/acquire/jobs", async (PanaDatabase db, CancellationToken ct) =>
-{
-    var jobs = await db.ListJobsAsync(100, ct);
-    return Results.Ok(jobs.Select(AcquisitionWorker.ToDto));
-});
-
-api.MapPost("/playlists/import", async (
-    PlaylistImportRequest request,
+api.MapPost("/acquire/candidate", async (
+    AcquireManualCandidateRequest request,
     HttpContext ctx,
-    PlaylistImportService importer,
+    IOptions<PanaOptions> opts,
+    AcquisitionWorker worker,
     CancellationToken ct) =>
 {
-    var userId = ctx.Request.Headers["X-Jellyfin-User-Id"].FirstOrDefault();
+    if (!PanaSecurity.IsAcquisitionAllowed(ctx, opts.Value))
+        return Results.StatusCode(StatusCodes.Status403Forbidden);
+
+    var userId = PanaSecurity.GetTrustedUserId(ctx);
     try
     {
-        var result = await importer.ImportAsync(request, userId, ct);
-        return Results.Ok(result);
+        var job = await worker.EnqueueManualCandidateAsync(request with { RequestedByUserId = userId }, ct);
+        return Results.Accepted($"/api/v1/acquire/jobs/{job.JobId}", job);
     }
     catch (ArgumentException ex)
     {
         return Results.BadRequest(new { error = ex.Message });
     }
+}).RequireRateLimiting("mutations");
+
+api.MapPost("/acquire/jobs/{jobId}/retry", async (
+    string jobId,
+    HttpContext ctx,
+    IOptions<PanaOptions> opts,
+    AcquisitionWorker worker,
+    CancellationToken ct) =>
+{
+    if (!PanaSecurity.IsAcquisitionAllowed(ctx, opts.Value))
+        return Results.StatusCode(StatusCodes.Status403Forbidden);
+
+    try
+    {
+        var retried = await worker.RetryJobAsync(
+            jobId,
+            PanaSecurity.GetTrustedUserId(ctx),
+            PanaSecurity.IsTrustedAdmin(ctx),
+            ct);
+        return retried is null ? Results.NotFound() : Results.Accepted($"/api/v1/acquire/jobs/{retried.JobId}", retried);
+    }
+    catch (UnauthorizedAccessException)
+    {
+        return Results.StatusCode(StatusCodes.Status403Forbidden);
+    }
+}).RequireRateLimiting("mutations");
+
+api.MapGet("/acquire/jobs", async (HttpContext ctx, PanaDatabase db, CancellationToken ct) =>
+{
+    var isAdmin = PanaSecurity.IsTrustedAdmin(ctx);
+    var userId = PanaSecurity.GetTrustedUserId(ctx);
+    var jobs = await db.ListJobsAsync(100, ct);
+
+    if (!isAdmin && !string.IsNullOrWhiteSpace(userId))
+    {
+        jobs = jobs
+            .Where(j => string.IsNullOrWhiteSpace(j.RequestedByUserId)
+                || string.Equals(j.RequestedByUserId, userId, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+    }
+
+    return Results.Ok(jobs.Select(AcquisitionWorker.ToDto));
 });
+
+api.MapDelete("/acquire/jobs/finished", async (HttpContext ctx, PanaDatabase db, CancellationToken ct) =>
+{
+    var deleted = await db.ClearFinishedJobsForUserAsync(
+        PanaSecurity.GetTrustedUserId(ctx),
+        PanaSecurity.IsTrustedAdmin(ctx),
+        ct);
+    return Results.Ok(new { cleared = deleted });
+});
+
+api.MapDelete("/acquire/jobs/{jobId}", async (
+    string jobId,
+    HttpContext ctx,
+    AcquisitionWorker worker,
+    CancellationToken ct) =>
+{
+    try
+    {
+        var removed = await worker.CancelOrDeleteJobAsync(
+            jobId,
+            ct,
+            PanaSecurity.GetTrustedUserId(ctx),
+            PanaSecurity.IsTrustedAdmin(ctx));
+        return removed ? Results.Ok(new { deleted = true, jobId }) : Results.NotFound();
+    }
+    catch (UnauthorizedAccessException)
+    {
+        return Results.StatusCode(StatusCodes.Status403Forbidden);
+    }
+});
+
+api.MapDelete("/albums/cache", async (
+    string? mbReleaseGroupId,
+    string? artist,
+    string? album,
+    HttpContext ctx,
+    PanaDatabase db,
+    CancellationToken ct) =>
+{
+    if (!PanaSecurity.IsTrustedAdmin(ctx))
+        return Results.StatusCode(StatusCodes.Status403Forbidden);
+
+    var removed = await db.DeleteCachedAlbumAsync(mbReleaseGroupId, artist, album, ct);
+    return Results.Ok(new { cleared = removed });
+});
+
+api.MapPost("/playlists/import", async (
+    PlaylistImportRequest request,
+    HttpContext ctx,
+    IOptions<PanaOptions> opts,
+    PlaylistImportService importer,
+    CancellationToken ct) =>
+{
+    var userId = PanaSecurity.GetTrustedUserId(ctx);
+    var allowAcquire = PanaSecurity.IsAcquisitionAllowed(ctx, opts.Value);
+    try
+    {
+        var result = await importer.ImportAsync(request, userId, ct, allowAcquisitions: allowAcquire);
+        return Results.Ok(result);
+    }
+    catch (UnauthorizedAccessException)
+    {
+        return Results.StatusCode(StatusCodes.Status403Forbidden);
+    }
+    catch (ArgumentException ex)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
+}).RequireRateLimiting("mutations");
 
 api.MapGet("/settings/audio", async (PanaDatabase db, IOptions<PanaOptions> opts, CancellationToken ct) =>
 {
@@ -141,17 +341,67 @@ api.MapGet("/settings/audio", async (PanaDatabase db, IOptions<PanaOptions> opts
     return Results.Ok(settings);
 });
 
-api.MapPut("/settings/audio", async (PanaAudioSettingsDto updated, PanaDatabase db, CancellationToken ct) =>
+api.MapPut("/settings/audio", async (
+    PanaAudioSettingsDto updated,
+    HttpContext ctx,
+    PanaDatabase db,
+    CancellationToken ct) =>
 {
+    if (!PanaSecurity.IsTrustedAdmin(ctx))
+        return Results.StatusCode(StatusCodes.Status403Forbidden);
+
+    var normalizedCodec = PanaSecurity.NormalizeAllowedCodec(updated.TargetCodec);
     var sanitized = updated with
     {
-        TargetCodec = string.IsNullOrWhiteSpace(updated.TargetCodec) ? "opus" : updated.TargetCodec.Trim().ToLowerInvariant(),
+        TargetCodec = normalizedCodec,
         TargetBitrateKbps = Math.Clamp(updated.TargetBitrateKbps, 64, 512)
     };
     await db.SaveAudioSettingsAsync(sanitized, ct);
     return Results.Ok(sanitized);
-});
+}).RequireRateLimiting("mutations");
 
 app.Run();
+
+public static class PanaSecurity
+{
+    private static readonly HashSet<string> AllowedCodecs = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "opus", "flac", "mp3", "aac", "m4a"
+    };
+
+    public static bool ConstantTimeSecretEquals(string? supplied, string? expected)
+    {
+        if (string.IsNullOrEmpty(supplied) || string.IsNullOrEmpty(expected))
+            return false;
+
+        Span<byte> suppliedHash = stackalloc byte[32];
+        Span<byte> expectedHash = stackalloc byte[32];
+        SHA256.HashData(Encoding.UTF8.GetBytes(supplied), suppliedHash);
+        SHA256.HashData(Encoding.UTF8.GetBytes(expected), expectedHash);
+        return CryptographicOperations.FixedTimeEquals(suppliedHash, expectedHash);
+    }
+
+    public static bool IsTrustedAdmin(HttpContext ctx) =>
+        string.Equals(ctx.Request.Headers["X-Jellyfin-Is-Admin"].FirstOrDefault(), "true", StringComparison.OrdinalIgnoreCase);
+
+    public static string? GetTrustedUserId(HttpContext ctx) =>
+        ctx.Request.Headers["X-Jellyfin-User-Id"].FirstOrDefault();
+
+    public static bool IsAcquisitionAllowed(HttpContext ctx, PanaOptions opts)
+    {
+        if (IsTrustedAdmin(ctx)) return true;
+        if (!opts.AllowNonAdminAcquisitions) return false;
+        var bridgeFlag = ctx.Request.Headers["X-Pana-Allow-NonAdmin-Acquire"].FirstOrDefault();
+        if (string.Equals(bridgeFlag, "false", StringComparison.OrdinalIgnoreCase))
+            return false;
+        return true;
+    }
+
+    public static string NormalizeAllowedCodec(string? codec)
+    {
+        var clean = codec?.Trim().ToLowerInvariant();
+        return !string.IsNullOrWhiteSpace(clean) && AllowedCodecs.Contains(clean) ? clean : "opus";
+    }
+}
 
 public partial class Program;

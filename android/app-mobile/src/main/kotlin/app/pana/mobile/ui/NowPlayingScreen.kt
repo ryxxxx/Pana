@@ -6,6 +6,7 @@ import android.media.MediaRouter2
 import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
@@ -45,24 +46,32 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DragHandle
-import androidx.compose.material.icons.rounded.FastForward
-import androidx.compose.material.icons.rounded.FastRewind
+import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.FavoriteBorder
+import androidx.compose.material.icons.rounded.Lyrics
+import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.QueuePlayNext
 import androidx.compose.material.icons.rounded.Shuffle
+import androidx.compose.material.icons.rounded.SkipNext
+import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.SpeakerGroup
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -86,6 +95,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
@@ -93,6 +106,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import app.pana.core.model.Track
+import app.pana.core.model.TrackLyrics
 import app.pana.mobile.R
 import app.pana.mobile.ui.components.PanaArtwork
 import app.pana.mobile.ui.components.PanaInteractiveRow
@@ -104,7 +118,14 @@ import coil3.request.ImageRequest
 import coil3.request.crossfade
 import kotlinx.coroutines.launch
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.roundToInt
+
+private enum class NowPlayingPane {
+    ARTWORK,
+    LYRICS,
+    QUEUE
+}
 
 @Composable
 fun NowPlayingOverlay(
@@ -113,11 +134,16 @@ fun NowPlayingOverlay(
     currentIndex: Int,
     isPlaying: Boolean,
     shuffleEnabled: Boolean,
+    sleepTimerActive: Boolean,
+    lyrics: TrackLyrics?,
+    isLoadingLyrics: Boolean,
     positionMs: Long,
     durationMs: Long,
     onDismiss: () -> Unit,
     onOpenAlbum: (String) -> Unit,
     onOpenArtist: (String) -> Unit,
+    onToggleFavorite: (Track) -> Unit,
+    onOpenTrackMenu: (Track) -> Unit,
     onTogglePlay: () -> Unit,
     onToggleShuffle: () -> Unit,
     onSeekTo: (Long) -> Unit,
@@ -127,25 +153,27 @@ fun NowPlayingOverlay(
     onPlayNext: (Track) -> Unit,
     onMoveQueueItem: (Int, Int) -> Unit,
     onRemoveFromQueue: (Int) -> Unit,
+    onClearUpcomingQueue: () -> Unit,
     onLongPressTrack: (Track) -> Unit
 ) {
     val colors = LocalPanaColors.current
     val context = LocalContext.current
     val density = LocalDensity.current
+    val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
 
-    var showQueue by remember { mutableStateOf(false) }
+    var pane by remember { mutableStateOf(NowPlayingPane.ARTWORK) }
+    val isSubPane = pane != NowPlayingPane.ARTWORK
 
-    // Android back inside Queue Mode morphs smoothly back to Artwork Mode first
-    BackHandler(enabled = showQueue) {
-        showQueue = false
+    // System back inside Lyrics or Queue morphs smoothly back to Artwork first
+    BackHandler(enabled = isSubPane) {
+        pane = NowPlayingPane.ARTWORK
     }
 
-    // Pure GPU-driven morph progress: 0f = Artwork Mode, 1f = Queue Mode (A.2)
     val morph by animateFloatAsState(
-        targetValue = if (showQueue) 1f else 0f,
+        targetValue = if (isSubPane) 1f else 0f,
         animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
-        label = "player_queue_morph"
+        label = "player_subpane_morph"
     )
 
     // Swipe-down-to-dismiss gesture on artwork/header
@@ -154,6 +182,15 @@ fun NowPlayingOverlay(
     val dismissDragState = rememberDraggableState { delta ->
         scope.launch {
             dragOffsetY.snapTo((dragOffsetY.value + delta).coerceAtLeast(0f))
+        }
+    }
+
+    // Horizontal swipe on expanded artwork to skip tracks
+    val artSwipeX = remember { Animatable(0f) }
+    val artSkipThresholdPx = with(density) { 68.dp.toPx() }
+    val artSwipeState = rememberDraggableState { delta ->
+        scope.launch {
+            artSwipeX.snapTo((artSwipeX.value + delta * 0.7f).coerceIn(-artSkipThresholdPx * 1.35f, artSkipThresholdPx * 1.35f))
         }
     }
 
@@ -179,7 +216,6 @@ fun NowPlayingOverlay(
         val screenWidthDp = maxWidth
         val screenHeightDp = maxHeight
 
-        // Vertically centered artwork geometry in the upper canvas above the controls deck
         val expandedArtSize = (screenWidthDp - 68.dp).coerceIn(248.dp, 308.dp)
         val compactArtSize = 52.dp
 
@@ -201,13 +237,13 @@ fun NowPlayingOverlay(
 
         val targetScale = (compactArtSizePx / expandedArtSizePx).coerceIn(0.1f, 1f)
         val artScale = lerp(1f, targetScale, morph)
-        val artTx = lerp(expandedArtXPx, compactArtXPx, morph)
+        val artTx = lerp(expandedArtXPx + artSwipeX.value, compactArtXPx, morph)
         val artTy = lerp(expandedArtYPx, compactArtYPx, morph)
 
         val artworkModeAlpha = (1f - morph * 1.7f).coerceIn(0f, 1f)
-        val queueModeAlpha = ((morph - 0.15f) / 0.85f).coerceIn(0f, 1f)
+        val subPaneAlpha = ((morph - 0.15f) / 0.85f).coerceIn(0f, 1f)
 
-        // 1. Rich radial accent bleed radiating outward from behind the rounded cover into pure #000000
+        // 1. Rich radial accent bleed radiating outward from behind the cover into pure #000000
         val centerXPx = with(density) { (screenWidthDp / 2f).toPx() }
         val centerYPx = expandedArtYPx + expandedArtSizePx * 0.50f
         val glowRadiusPx = with(density) { (screenWidthDp * 1.05f).toPx() }
@@ -229,18 +265,21 @@ fun NowPlayingOverlay(
                 )
         )
 
-        // 2. Top drag handle pill
+        // 2. Top drag handle pill (both draggable AND clickable to dismiss / step back)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .statusBarsPadding()
+                .clickable {
+                    if (isSubPane) pane = NowPlayingPane.ARTWORK else onDismiss()
+                }
                 .draggable(
                     state = dismissDragState,
                     orientation = Orientation.Vertical,
                     onDragStopped = {
                         scope.launch {
                             if (dragOffsetY.value >= dismissThresholdPx) {
-                                if (showQueue) showQueue = false else onDismiss()
+                                if (isSubPane) pane = NowPlayingPane.ARTWORK else onDismiss()
                             }
                             dragOffsetY.animateTo(0f, spring(stiffness = Spring.StiffnessMediumLow))
                         }
@@ -259,23 +298,23 @@ fun NowPlayingOverlay(
             )
         }
 
-        // 3. Pre-mounted Queue Layer (zero frame-1 inflation lag! GPU alpha + slide only)
+        // 3. Morphed Sub-Pane Layer (Queue OR Time-Synced Lyrics)
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .zIndex(if (showQueue) 2f else 0f)
+                .zIndex(if (isSubPane) 2f else 0f)
                 .graphicsLayer {
-                    alpha = queueModeAlpha
+                    alpha = subPaneAlpha
                     translationY = (1f - morph) * 44f
                 }
                 .padding(top = compactArtY)
         ) {
-            // Compact Top Now Playing Header (tap anywhere on cover/title to morph back to Artwork)
+            // Compact Top Now Playing Header (tap cover/title to morph back to Artwork)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(compactArtSize)
-                    .clickable(enabled = showQueue) { showQueue = false }
+                    .clickable(enabled = isSubPane) { pane = NowPlayingPane.ARTWORK }
                     .padding(start = compactArtX + compactArtSize + 12.dp, end = 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
@@ -297,89 +336,104 @@ fun NowPlayingOverlay(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                IconButton(onClick = onTogglePlay, enabled = showQueue) {
-                    Icon(
-                        imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                        contentDescription = stringResource(R.string.cd_play_pause),
-                        tint = colors.text,
-                        modifier = Modifier.size(26.dp)
-                    )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = {
+                            pane = if (pane == NowPlayingPane.LYRICS) NowPlayingPane.QUEUE else NowPlayingPane.LYRICS
+                        },
+                        enabled = isSubPane
+                    ) {
+                        Icon(
+                            imageVector = if (pane == NowPlayingPane.LYRICS) Icons.AutoMirrored.Rounded.QueueMusic else Icons.Rounded.Lyrics,
+                            contentDescription = stringResource(if (pane == NowPlayingPane.LYRICS) R.string.np_queue else R.string.cd_lyrics),
+                            tint = colors.muted,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                    IconButton(onClick = onTogglePlay, enabled = isSubPane) {
+                        Icon(
+                            imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                            contentDescription = stringResource(R.string.cd_play_pause),
+                            tint = colors.text,
+                            modifier = Modifier.size(26.dp)
+                        )
+                    }
                 }
             }
 
             Spacer(Modifier.height(14.dp))
 
-            // Up Next + Single Borderless Context-Aware Shuffle Toggle
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                PanaSectionHeader(stringResource(R.string.np_up_next))
-                Box(contentAlignment = Alignment.Center) {
-                    IconButton(
-                        onClick = onToggleShuffle,
-                        enabled = showQueue,
-                        modifier = Modifier.size(40.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Shuffle,
-                            contentDescription = stringResource(R.string.cd_shuffle),
-                            tint = if (shuffleEnabled) colors.accent else colors.muted,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
-                    if (shuffleEnabled) {
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.BottomCenter)
-                                .padding(bottom = 4.dp)
-                                .size(4.dp)
-                                .clip(CircleShape)
-                                .background(colors.accent)
-                        )
-                    }
-                }
-            }
-
-            HorizontalDivider(color = colors.border, thickness = 1.dp, modifier = Modifier.padding(horizontal = 20.dp))
-
-            if (upcomingTracks.isEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = stringResource(R.string.np_queue_empty),
-                        color = colors.muted,
-                        fontSize = 13.sp
-                    )
-                }
-            } else {
-                DraggableUpcomingQueueList(
-                    upcomingTracks = upcomingTracks,
-                    upcomingStartIndex = upcomingStartIndex,
+            if (pane == NowPlayingPane.LYRICS) {
+                SyncedLyricsPane(
+                    lyrics = lyrics,
+                    isLoading = isLoadingLyrics,
+                    positionMs = positionMs,
                     bottomPadding = navBottom + 28.dp,
-                    onPlayQueueIndex = onPlayQueueIndex,
-                    onPlayNext = onPlayNext,
-                    onMoveQueueItem = onMoveQueueItem,
-                    onRemoveFromQueue = onRemoveFromQueue,
-                    onLongPressTrack = onLongPressTrack,
+                    onSeekTo = onSeekTo,
                     modifier = Modifier.weight(1f)
                 )
+            } else {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    PanaSectionHeader(stringResource(R.string.np_up_next))
+                    if (upcomingTracks.isNotEmpty()) {
+                        TextButton(
+                            onClick = onClearUpcomingQueue,
+                            enabled = isSubPane,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                        ) {
+                            Text(
+                                text = stringResource(R.string.np_clear_queue),
+                                color = colors.muted,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = colors.border, thickness = 1.dp, modifier = Modifier.padding(horizontal = 20.dp))
+
+                if (upcomingTracks.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = stringResource(R.string.np_queue_empty),
+                            color = colors.muted,
+                            fontSize = 13.sp
+                        )
+                    }
+                } else {
+                    DraggableUpcomingQueueList(
+                        upcomingTracks = upcomingTracks,
+                        upcomingStartIndex = upcomingStartIndex,
+                        bottomPadding = navBottom + 28.dp,
+                        onPlayQueueIndex = onPlayQueueIndex,
+                        onPlayNext = onPlayNext,
+                        onMoveQueueItem = onMoveQueueItem,
+                        onRemoveFromQueue = onRemoveFromQueue,
+                        onLongPressTrack = onLongPressTrack,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
             }
         }
 
-        // 4. Artwork Mode Controls Deck (GPU alpha + slide, sits cleanly on pure #000000)
-        if (!showQueue || artworkModeAlpha > 0.01f) {
+        // 4. Artwork Mode Controls Deck
+        if (!isSubPane || artworkModeAlpha > 0.01f) {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .zIndex(if (!showQueue) 2f else 1f)
+                    .zIndex(if (!isSubPane) 2f else 1f)
                     .graphicsLayer {
                         alpha = artworkModeAlpha
                         translationY = morph * 36f
@@ -387,7 +441,7 @@ fun NowPlayingOverlay(
                     .draggable(
                         state = dismissDragState,
                         orientation = Orientation.Vertical,
-                        enabled = !showQueue,
+                        enabled = !isSubPane,
                         onDragStopped = {
                             scope.launch {
                                 if (dragOffsetY.value >= dismissThresholdPx) onDismiss()
@@ -400,36 +454,73 @@ fun NowPlayingOverlay(
                     .padding(bottom = 18.dp),
                 verticalArrangement = Arrangement.Bottom
             ) {
-                // Title -> Album, Artist -> Artist (no horizontal 3-dot button)
-                Column(
+                // Title/Artist on left + Favourite Heart & subtle Overflow on right
+                Row(
                     modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Text(
-                        text = track.title,
-                        color = colors.text,
-                        fontSize = 22.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.clickable(enabled = !showQueue && !track.albumId.isNullOrBlank()) {
-                            track.albumId?.let { onOpenAlbum(it) }
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Text(
+                            text = track.title,
+                            color = colors.text,
+                            fontSize = 22.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.clickable(enabled = !isSubPane && !track.albumId.isNullOrBlank()) {
+                                track.albumId?.let { onOpenAlbum(it) }
+                            }
+                        )
+                        Text(
+                            text = track.artist.ifBlank { track.albumTitle },
+                            color = colors.muted,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Normal,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.clickable(enabled = !isSubPane && track.artist.isNotBlank()) {
+                                onOpenArtist(track.artist)
+                            }
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (track.isAvailableOnJellyfin) {
+                            IconButton(
+                                onClick = { onToggleFavorite(track) },
+                                enabled = !isSubPane,
+                                modifier = Modifier.size(40.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (track.isFavorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                                    contentDescription = stringResource(if (track.isFavorite) R.string.action_unfavourite else R.string.action_favourite),
+                                    tint = if (track.isFavorite) colors.accent else colors.muted,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
                         }
-                    )
-                    Text(
-                        text = track.artist.ifBlank { track.albumTitle },
-                        color = colors.muted,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Normal,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.clickable(enabled = !showQueue && track.artist.isNotBlank()) {
-                            onOpenArtist(track.artist)
+                        IconButton(
+                            onClick = { onOpenTrackMenu(track) },
+                            enabled = !isSubPane,
+                            modifier = Modifier.size(40.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Rounded.MoreHoriz,
+                                    contentDescription = stringResource(R.string.cd_more_options),
+                                    tint = if (sleepTimerActive) colors.accent else colors.muted,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
                         }
-                    )
+                    }
                 }
 
-                Spacer(Modifier.height(22.dp))
+                Spacer(Modifier.height(20.dp))
 
                 PanaScrubBar(
                     positionMs = positionMs,
@@ -437,22 +528,22 @@ fun NowPlayingOverlay(
                     onSeekTo = onSeekTo
                 )
 
-                Spacer(Modifier.height(22.dp))
+                Spacer(Modifier.height(20.dp))
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceEvenly,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    IconButton(onClick = onPrev, enabled = !showQueue, modifier = Modifier.size(56.dp)) {
+                    IconButton(onClick = onPrev, enabled = !isSubPane, modifier = Modifier.size(56.dp)) {
                         Icon(
-                            imageVector = Icons.Rounded.FastRewind,
+                            imageVector = Icons.Rounded.SkipPrevious,
                             contentDescription = stringResource(R.string.cd_previous),
                             tint = colors.text,
                             modifier = Modifier.size(40.dp)
                         )
                     }
-                    IconButton(onClick = onTogglePlay, enabled = !showQueue, modifier = Modifier.size(72.dp)) {
+                    IconButton(onClick = onTogglePlay, enabled = !isSubPane, modifier = Modifier.size(72.dp)) {
                         Icon(
                             imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                             contentDescription = stringResource(R.string.cd_play_pause),
@@ -460,9 +551,9 @@ fun NowPlayingOverlay(
                             modifier = Modifier.size(54.dp)
                         )
                     }
-                    IconButton(onClick = onNext, enabled = !showQueue, modifier = Modifier.size(56.dp)) {
+                    IconButton(onClick = onNext, enabled = !isSubPane, modifier = Modifier.size(56.dp)) {
                         Icon(
-                            imageVector = Icons.Rounded.FastForward,
+                            imageVector = Icons.Rounded.SkipNext,
                             contentDescription = stringResource(R.string.cd_next),
                             tint = colors.text,
                             modifier = Modifier.size(40.dp)
@@ -470,57 +561,84 @@ fun NowPlayingOverlay(
                     }
                 }
 
-                Spacer(Modifier.height(24.dp))
+                Spacer(Modifier.height(22.dp))
 
+                // Symmetrical 4-Icon Utility Row: Audio Output, Lyrics, Shuffle, Queue
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 20.dp),
+                        .padding(horizontal = 12.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     IconButton(
                         onClick = { openSystemAudioOutputSwitcher(context) },
-                        enabled = !showQueue,
-                        modifier = Modifier.size(52.dp)
+                        enabled = !isSubPane,
+                        modifier = Modifier.size(48.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.SpeakerGroup,
                             contentDescription = stringResource(R.string.cd_audio_output),
-                            tint = colors.text.copy(alpha = 0.78f),
-                            modifier = Modifier.size(30.dp)
+                            tint = colors.text.copy(alpha = 0.76f),
+                            modifier = Modifier.size(25.dp)
+                        )
+                    }
+
+                    IconButton(
+                        onClick = { pane = NowPlayingPane.LYRICS },
+                        enabled = !isSubPane,
+                        modifier = Modifier.size(48.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Lyrics,
+                            contentDescription = stringResource(R.string.cd_lyrics),
+                            tint = if (lyrics != null) colors.text.copy(alpha = 0.85f) else colors.muted.copy(alpha = 0.6f),
+                            modifier = Modifier.size(24.dp)
                         )
                     }
 
                     Box(contentAlignment = Alignment.Center) {
                         IconButton(
-                            onClick = { showQueue = true },
-                            enabled = !showQueue,
-                            modifier = Modifier.size(52.dp)
+                            onClick = onToggleShuffle,
+                            enabled = !isSubPane,
+                            modifier = Modifier.size(48.dp)
                         ) {
                             Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.QueueMusic,
-                                contentDescription = stringResource(R.string.np_queue),
-                                tint = colors.text.copy(alpha = 0.78f),
-                                modifier = Modifier.size(30.dp)
+                                imageVector = Icons.Rounded.Shuffle,
+                                contentDescription = stringResource(R.string.cd_shuffle),
+                                tint = if (shuffleEnabled) colors.accent else colors.text.copy(alpha = 0.76f),
+                                modifier = Modifier.size(24.dp)
                             )
                         }
                         if (shuffleEnabled) {
                             Box(
                                 modifier = Modifier
-                                    .align(Alignment.TopEnd)
-                                    .padding(top = 10.dp, end = 10.dp)
-                                    .size(6.dp)
+                                    .align(Alignment.BottomCenter)
+                                    .padding(bottom = 6.dp)
+                                    .size(4.dp)
                                     .clip(CircleShape)
                                     .background(colors.accent)
                             )
                         }
                     }
+
+                    IconButton(
+                        onClick = { pane = NowPlayingPane.QUEUE },
+                        enabled = !isSubPane,
+                        modifier = Modifier.size(48.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.QueueMusic,
+                            contentDescription = stringResource(R.string.np_queue),
+                            tint = colors.text.copy(alpha = 0.76f),
+                            modifier = Modifier.size(26.dp)
+                        )
+                    }
                 }
             }
         }
 
-        // 5. Shared Morphing Artwork Card — Fixed size, 100% GPU graphicsLayer transform (0 relayouts!)
+        // 5. Shared Morphing Artwork Card — 100% GPU graphicsLayer transform + horizontal track-skip swipe
         Box(
             modifier = Modifier
                 .size(expandedArtSize)
@@ -535,7 +653,25 @@ fun NowPlayingOverlay(
                 .clip(RoundedCornerShape(18.dp))
                 .background(colors.surface)
                 .border(1.dp, colors.text.copy(alpha = 0.12f), RoundedCornerShape(18.dp))
-                .clickable(enabled = showQueue) { showQueue = false }
+                .draggable(
+                    state = artSwipeState,
+                    orientation = Orientation.Horizontal,
+                    enabled = !isSubPane,
+                    onDragStopped = {
+                        val delta = artSwipeX.value
+                        scope.launch {
+                            if (delta <= -artSkipThresholdPx) {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onNext()
+                            } else if (delta >= artSkipThresholdPx) {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onPrev()
+                            }
+                            artSwipeX.animateTo(0f, spring(stiffness = Spring.StiffnessMediumLow))
+                        }
+                    }
+                )
+                .clickable(enabled = isSubPane) { pane = NowPlayingPane.ARTWORK }
         ) {
             if (!highResCoverUrl.isNullOrBlank()) {
                 AsyncImage(
@@ -558,6 +694,102 @@ fun NowPlayingOverlay(
                         fontSize = 72.sp,
                         fontWeight = FontWeight.Bold
                     )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SyncedLyricsPane(
+    lyrics: TrackLyrics?,
+    isLoading: Boolean,
+    positionMs: Long,
+    bottomPadding: androidx.compose.ui.unit.Dp,
+    onSeekTo: (Long) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = LocalPanaColors.current
+    val listState = rememberLazyListState()
+
+    val activeLineIndex = remember(lyrics, positionMs) {
+        if (lyrics == null || !lyrics.isSynced || lyrics.lines.isEmpty()) -1
+        else {
+            lyrics.lines.indexOfLast { line ->
+                val start = line.startMs
+                start != null && start <= positionMs + 250L
+            }
+        }
+    }
+
+    LaunchedEffect(activeLineIndex) {
+        if (activeLineIndex >= 0) {
+            val targetIdx = (activeLineIndex - 2).coerceAtLeast(0)
+            runCatching { listState.animateScrollToItem(targetIdx) }
+        }
+    }
+
+    Column(modifier = modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            PanaSectionHeader(stringResource(R.string.np_lyrics_title))
+        }
+        HorizontalDivider(color = colors.border, thickness = 1.dp, modifier = Modifier.padding(horizontal = 20.dp))
+
+        when {
+            isLoading -> {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        CircularProgressIndicator(color = colors.accent, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                        Text(stringResource(R.string.np_lyrics_loading), color = colors.muted, fontSize = 13.sp)
+                    }
+                }
+            }
+
+            lyrics == null || lyrics.lines.isEmpty() -> {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text(stringResource(R.string.np_lyrics_empty), color = colors.muted, fontSize = 13.sp)
+                }
+            }
+
+            else -> {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(top = 18.dp, bottom = bottomPadding + 64.dp, start = 24.dp, end = 24.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                ) {
+                    itemsIndexed(lyrics.lines, key = { idx, _ -> "lyr_$idx" }) { idx, line ->
+                        val isActive = !lyrics.isSynced || idx == activeLineIndex
+                        val lineColor by animateColorAsState(
+                            targetValue = when {
+                                !lyrics.isSynced -> colors.text.copy(alpha = 0.88f)
+                                isActive -> colors.text
+                                else -> colors.muted.copy(alpha = 0.42f)
+                            },
+                            animationSpec = tween(200),
+                            label = "lyric_color"
+                        )
+
+                        Text(
+                            text = line.text.ifBlank { "♪" },
+                            color = lineColor,
+                            fontSize = if (lyrics.isSynced && isActive) 20.sp else 17.sp,
+                            fontWeight = if (lyrics.isSynced && isActive) FontWeight.Bold else FontWeight.Medium,
+                            lineHeight = 25.sp,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(enabled = line.startMs != null) {
+                                    line.startMs?.let { onSeekTo(it) }
+                                }
+                                .padding(vertical = 2.dp)
+                        )
+                    }
                 }
             }
         }
@@ -723,7 +955,14 @@ private fun PanaScrubBar(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(22.dp)
+                .height(24.dp)
+                .semantics {
+                    progressBarRangeInfo = ProgressBarRangeInfo(displayedFraction, 0f..1f)
+                    setProgress { targetValue ->
+                        onSeekTo((targetValue.coerceIn(0f, 1f) * safeDuration).toLong())
+                        true
+                    }
+                }
                 .onSizeChanged { barWidthPx = it.width.toFloat().coerceAtLeast(1f) }
                 .pointerInput(safeDuration) {
                     detectTapGestures { offset ->
@@ -807,19 +1046,17 @@ private fun openSystemAudioOutputSwitcher(context: Context) {
 
     if (!broadcastSent) {
         runCatching {
-            context.startActivity(
-                Intent(Settings.ACTION_BLUETOOTH_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            )
+            context.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         }
     }
 }
 
-private fun lerp(start: Float, stop: Float, fraction: Float): Float =
-    start + (stop - start) * fraction
-
-private fun formatPlayerTime(durationMs: Long): String {
-    val totalSec = (durationMs / 1000L).coerceAtLeast(0L)
+private fun formatPlayerTime(ms: Long): String {
+    val totalSec = (ms / 1000L).coerceAtLeast(0L)
     val mins = totalSec / 60L
     val secs = totalSec % 60L
     return String.format(Locale.US, "%d:%02d", mins, secs)
 }
+
+private fun lerp(start: Float, stop: Float, fraction: Float): Float =
+    start + (stop - start) * fraction

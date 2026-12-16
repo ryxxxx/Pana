@@ -1,6 +1,7 @@
 using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.Extensions.Options;
+using Pana.Contracts;
 using Pana.Server.Configuration;
 
 namespace Pana.Server.Services;
@@ -11,15 +12,50 @@ public sealed record SlskdCandidate(
     long SizeBytes,
     int? BitRate,
     int? LengthSeconds,
-    int Score
-);
+    int Score,
+    bool HasFreeSlot = false,
+    long UploadSpeed = 0
+)
+{
+    public SlskdCandidateFileDto ToDto() => new(
+        Username,
+        Filename,
+        SizeBytes,
+        BitRate,
+        LengthSeconds,
+        Score,
+        HasFreeSlot,
+        UploadSpeed
+    );
+}
 
 public sealed record SlskdAlbumFolder(
     string Username,
     string Directory,
     IReadOnlyList<SlskdCandidate> Files,
     int FolderScore
-);
+)
+{
+    public SlskdFolderCandidateDto ToDto()
+    {
+        var extCounts = Files
+            .GroupBy(f => Path.GetExtension(f.Filename).TrimStart('.').ToUpperInvariant())
+            .OrderByDescending(g => g.Count())
+            .Select(g => g.Key)
+            .FirstOrDefault() ?? "AUDIO";
+        var avgBitrate = Files.Where(f => f.BitRate is > 0).Select(f => f.BitRate!.Value).DefaultIfEmpty(0).Average();
+        var summary = avgBitrate > 0 && extCounts != "FLAC" ? $"{extCounts} {(int)avgBitrate}k" : extCounts;
+        return new SlskdFolderCandidateDto(
+            Username: Username,
+            Directory: Directory,
+            FileCount: Files.Count,
+            FormatSummary: summary,
+            FolderScore: FolderScore,
+            HasFreeSlot: Files.Any(f => f.HasFreeSlot),
+            Files: Files.Select(f => f.ToDto()).ToList()
+        );
+    }
+}
 
 /// <summary>
 /// Paced REST client targeting your existing `slskd` container behind `gluetun`
@@ -81,6 +117,26 @@ public sealed class SlskdClient
         return GroupIntoAlbumFolders(all, expectedTrackCount);
     }
 
+    public async Task<SlskdCandidateSearchResponse> SearchInteractiveCandidatesAsync(
+        string query,
+        int? expectedDurationMs,
+        int? expectedTrackCount,
+        CancellationToken ct = default)
+    {
+        var all = await SearchAllScoredCandidatesAsync(query, expectedDurationMs, ct);
+        var distinctTracks = all
+            .GroupBy(c => c.Username, StringComparer.OrdinalIgnoreCase)
+            .Select(g => g.OrderByDescending(c => c.Score).First())
+            .OrderByDescending(c => c.Score)
+            .Take(12)
+            .Select(c => c.ToDto())
+            .ToList();
+        var folders = GroupIntoAlbumFolders(all, expectedTrackCount)
+            .Select(f => f.ToDto())
+            .ToList();
+        return new SlskdCandidateSearchResponse(query, distinctTracks, folders);
+    }
+
     public static IReadOnlyList<SlskdAlbumFolder> GroupIntoAlbumFolders(
         IReadOnlyList<SlskdCandidate> candidates,
         int? expectedTrackCount = null)
@@ -113,7 +169,7 @@ public sealed class SlskdClient
                 );
             })
             .OrderByDescending(f => f.FolderScore)
-            .Take(5)
+            .Take(8)
             .ToList();
     }
 
@@ -199,7 +255,7 @@ public sealed class SlskdClient
                 var score = ScoreCandidate(filename, bitrate, lengthSec, expectedDurationMs, hasFreeSlot, uploadSpeed);
                 if (score > 0)
                 {
-                    candidates.Add(new SlskdCandidate(username, filename, size, bitrate, lengthSec, score));
+                    candidates.Add(new SlskdCandidate(username, filename, size, bitrate, lengthSec, score, hasFreeSlot, uploadSpeed));
                 }
             }
         }
@@ -283,25 +339,73 @@ public sealed class SlskdClient
     }
 
     /// <summary>
-    /// Resolves where slskd saves a completed remote file under the shared `/downloads` mount.
-    /// slskd stores files under `{downloadsRoot}/{lastDirectoryName}/{fileName}`.
+    /// Safely resolves where slskd saves a completed remote file under `/downloads`.
+    /// Rejects dot-segment traversal, wildcard injection, and symbolic links.
     /// </summary>
     public static string? LocateDownloadedFile(string downloadsRoot, string remoteFilename)
     {
-        if (!Directory.Exists(downloadsRoot)) return null;
+        if (string.IsNullOrWhiteSpace(downloadsRoot)
+            || string.IsNullOrWhiteSpace(remoteFilename)
+            || !Directory.Exists(downloadsRoot))
+        {
+            return null;
+        }
+
+        if (remoteFilename.Any(char.IsControl)) return null;
+
+        var fullRoot = Path.GetFullPath(downloadsRoot);
         var normalized = remoteFilename.Replace('\\', '/');
         var segments = normalized.Split('/', StringSplitOptions.RemoveEmptyEntries);
         if (segments.Length == 0) return null;
 
         var fileName = segments[^1];
-        if (segments.Length >= 2)
+        if (fileName is "." or ".." || fileName.IndexOfAny(['/', '\\']) >= 0)
         {
-            var direct = Path.Combine(downloadsRoot, segments[^2], fileName);
-            if (File.Exists(direct)) return direct;
+            return null;
         }
 
-        // Fallback bounded recursive search for matching filename
-        return Directory.EnumerateFiles(downloadsRoot, fileName, SearchOption.AllDirectories).FirstOrDefault();
+        if (segments.Length >= 2)
+        {
+            var parentSegment = segments[^2];
+            if (parentSegment is not "." and not "..")
+            {
+                try
+                {
+                    var direct = AudioTranscoderService.EnsurePathWithinRoot(fullRoot, Path.Combine(fullRoot, parentSegment, fileName));
+                    if (IsRegularSafeFile(direct)) return direct;
+                }
+                catch
+                {
+                    return null;
+                }
+            }
+        }
+
+        // Fallback bounded recursive scan using exact filename matching (never passing untrusted glob patterns)
+        int inspected = 0;
+        foreach (var path in Directory.EnumerateFiles(fullRoot, "*", SearchOption.AllDirectories))
+        {
+            if (++inspected > 5000) break;
+            if (!string.Equals(Path.GetFileName(path), fileName, StringComparison.OrdinalIgnoreCase)) continue;
+            try
+            {
+                var verified = AudioTranscoderService.EnsurePathWithinRoot(fullRoot, path);
+                if (IsRegularSafeFile(verified)) return verified;
+            }
+            catch
+            {
+                // Ignore any path escaping root
+            }
+        }
+
+        return null;
+    }
+
+    private static bool IsRegularSafeFile(string path)
+    {
+        if (!File.Exists(path)) return false;
+        var attrs = File.GetAttributes(path);
+        return (attrs & FileAttributes.ReparsePoint) == 0;
     }
 
     /// <summary>

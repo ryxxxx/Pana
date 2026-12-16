@@ -1,7 +1,7 @@
-# Example Docker Compose wiring `pana` privately alongside your existing
+# Hardened Docker Compose wiring `pana` privately alongside your existing
 # Jellyfin 12.4 server and gluetun + slskd stack.
-# `pana` is NEVER exposed to the public internet—Jellyfin's `Pana Connect`
-# plugin proxies authenticated requests internally over `media-net`.
+# `pana` is NEVER exposed to the public internet (no `ports:` mapping)—Jellyfin's
+# `Pana Connect` plugin proxies authenticated requests internally over `media-net`.
 
 services:
   pana:
@@ -11,12 +11,32 @@ services:
     image: pana:latest
     container_name: pana
     restart: unless-stopped
+
+    # --- Runtime Sandbox & Blast-Radius Containment ---
+    # Traps untrusted P2P media parsing (`ffmpeg` / `TagLibSharp`) inside an immutable,
+    # unprivileged, capability-dropped container with bounded CPU/RAM/PIDs.
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=256m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 1g
+    memswap_limit: 1g
+    cpus: 2.0
+
     environment:
-      # Shared secret also entered in Jellyfin Dashboard -> Plugins -> Pana Connect
+      - DOTNET_EnableDiagnostics=0
+      - TMPDIR=/tmp
+      # Shared secret (generate via `openssl rand -hex 32`); also configure in Jellyfin -> Plugins -> Pana Connect
       - PANA__InternalApiSecret=change-me-to-a-long-random-secret
-      # Internal URL to your Jellyfin 12.4 server (for targeted folder library scans)
+      # Whether non-admin Jellyfin accounts may trigger Soulseek downloads
+      - PANA__AllowNonAdminAcquisitions=true
+      # Internal URL to your Jellyfin 12.4 server (for targeted folder library scans & playlist sync)
       - PANA__Jellyfin__BaseUrl=http://jellyfin:8096
-      - PANA__Jellyfin__ApiKey=your-jellyfin-admin-api-key
+      - PANA__Jellyfin__ApiKey=your-jellyfin-api-key
       # Existing slskd instance routed behind gluetun
       - PANA__Slskd__BaseUrl=http://gluetun:5030
       - PANA__Slskd__ApiKey=your-slskd-api-key
@@ -26,15 +46,19 @@ services:
       - PANA__Audio__PostProcessEnabled=true
       - PANA__Audio__Codec=opus
       - PANA__Audio__BitrateKbps=160
+      # Set CleanupSourceDownloads=false if mounting /downloads as read-only (:ro)
+      - PANA__Audio__CleanupSourceDownloads=true
       - PANA__Paths__SlskdDownloads=/downloads
       - PANA__Paths__MusicLibrary=/music
       - PANA__Paths__DatabasePath=/data/pana.db
       # MusicBrainz contact string (required by MusicBrainz API policy)
       - PANA__MusicBrainz__UserAgent=Pana/1.0 (https://github.com/yourname/pana)
     volumes:
-      - ./data/pana:/data
-      - /path/to/slskd/downloads:/downloads
-      - /path/to/jellyfin/music:/music
+      # Ensure host `./data/pana` and `/music` are writable by container UID 1654 ($APP_UID)
+      - ./data/pana:/data:rw
+      # Tip: if PANA__Audio__CleanupSourceDownloads=false, mount /downloads as `:ro`
+      - /path/to/slskd/downloads:/downloads:rw
+      - /path/to/jellyfin/music:/music:rw
     networks:
       - media-net
 
