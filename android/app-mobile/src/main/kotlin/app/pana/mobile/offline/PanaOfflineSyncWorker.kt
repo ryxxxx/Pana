@@ -143,7 +143,13 @@ class PanaOfflineSyncWorker(
             val colTracks = crossRefs[col.id].orEmpty()
                 .mapNotNull { ref -> existingTracksById[ref.trackId] }
                 .filter { it.isAvailableOnJellyfin }
-                .map { OfflineTrackSize(it.id, it.estimatedSizeBytes.coerceAtLeast(1_000_000L)) }
+                .map { entity ->
+                    val actualSize = entity.localFilePath
+                        ?.let { path -> File(path).takeIf { f -> f.exists() }?.length() }
+                        ?.takeIf { it > 0L }
+                        ?: entity.estimatedSizeBytes.coerceAtLeast(1_000_000L)
+                    OfflineTrackSize(entity.id, actualSize)
+                }
 
             val isPinnedUnit = col.isExplicitlyDownloaded ||
                 col.id in explicitIds ||
@@ -179,22 +185,38 @@ class PanaOfflineSyncWorker(
         }
 
         // 3. Evict tracks belonging solely to evicted collections (and any cached lyrics sidecars)
-        for (trackId in plan.tracksToDeleteFromDisk) {
-            val entity = existingTracksById[trackId]
-            entity?.localFilePath?.let { path ->
-                runCatching {
-                    val f = File(path)
-                    if (f.canonicalFile.parentFile == canonicalOfflineRoot) {
-                        f.delete()
+        // Guard: never wipe on-disk files if collections exist in Room but none were hydrated yet (e.g. offline start)
+        val hasHydratedUnits = units.any { it.tracks.isNotEmpty() }
+        if (hasHydratedUnits || !downloadEverything) {
+            for (trackId in plan.tracksToDeleteFromDisk) {
+                val entity = existingTracksById[trackId]
+                entity?.localFilePath?.let { path ->
+                    runCatching {
+                        val f = File(path)
+                        if (f.canonicalFile.parentFile == canonicalOfflineRoot) {
+                            f.delete()
+                        }
                     }
                 }
+                val safeBase = PanaApiClient.safeOfflineBaseName(trackId)
+                runCatching { File(offlineDir, "$safeBase.lyrics.json").delete() }
+                dao.clearTrackLocalFile(trackId)
+                existingTracksById[trackId]?.let { existingTracksById[trackId] = it.copy(localFilePath = null) }
             }
-            val safeBase = PanaApiClient.safeOfflineBaseName(trackId)
-            runCatching { File(offlineDir, "$safeBase.lyrics.json").delete() }
-            dao.clearTrackLocalFile(trackId)
         }
 
         // 4. Download missing retained audio tracks FIRST using 4x parallel HTTP streams & 64 KB buffers
+        val pinnedTrackIds = units
+            .filter { it.id in plan.explicitlyPinnedCollectionIds }
+            .flatMap { it.tracks }
+            .map { it.trackId }
+            .toSet()
+
+        val initialUnpinnedBytesOnDisk = existingTracksById.values
+            .filter { it.id !in pinnedTrackIds && !it.localFilePath.isNullOrBlank() }
+            .sumOf { File(it.localFilePath!!).takeIf { f -> f.exists() }?.length() ?: 0L }
+        val liveUnpinnedBytes = AtomicLong(initialUnpinnedBytesOnDisk)
+
         val missingTrackIds = plan.retainedTrackIds.filter { trackId ->
             val entity = existingTracksById[trackId]
             entity != null && (entity.localFilePath.isNullOrBlank() || !File(entity.localFilePath!!).exists())
@@ -216,6 +238,29 @@ class PanaOfflineSyncWorker(
                         downloadSem.withPermit {
                             if (isStopped) return@withPermit
                             val entity = existingTracksById[trackId] ?: return@withPermit
+
+                            // Re-check live storage cap between tracks so lowering the slider mid-sync
+                            // stops further unpinned downloads gracefully without resetting or wiping progress.
+                            val isPinnedTrack = trackId in pinnedTrackIds
+                            if (!isPinnedTrack) {
+                                val liveConfig = prefs.getString("offline_config", null)?.let { raw ->
+                                    runCatching { json.decodeFromString<OfflineAudioConfig>(raw) }.getOrNull()
+                                } ?: config
+                                val liveCapBytes = liveConfig.maxUnpinnedStorageGb.toLong() * 1_000_000_000L
+                                if (liveConfig.downloadMode != OfflineDownloadMode.EVERYTHING ||
+                                    liveUnpinnedBytes.get() >= liveCapBytes
+                                ) {
+                                    val done = completedCount.incrementAndGet()
+                                    maybePushThrottledProgress(
+                                        completed = done,
+                                        total = totalToDownload,
+                                        currentTitle = entity.title,
+                                        lastEpochRef = lastProgressReportMs,
+                                        force = done >= totalToDownload
+                                    )
+                                    return@withPermit
+                                }
+                            }
 
                             maybePushThrottledProgress(
                                 completed = completedCount.get(),
@@ -244,8 +289,12 @@ class PanaOfflineSyncWorker(
                             if (ok && tempFile.exists() && tempFile.length() > 0L) {
                                 if (targetFile.exists()) targetFile.delete()
                                 if (tempFile.renameTo(targetFile)) {
+                                    val fileLen = targetFile.length()
+                                    if (!isPinnedTrack) {
+                                        liveUnpinnedBytes.addAndGet(fileLen)
+                                    }
                                     daoMutex.withLock {
-                                        dao.updateTrackLocalFile(entity.id, targetFile.absolutePath, targetFile.length())
+                                        dao.updateTrackLocalFile(entity.id, targetFile.absolutePath, fileLen)
                                     }
                                     newlyDownloadedEntities.add(entity)
                                 }

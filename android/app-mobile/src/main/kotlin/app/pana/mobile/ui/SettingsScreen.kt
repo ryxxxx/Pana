@@ -23,6 +23,9 @@ import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -34,7 +37,13 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import kotlin.math.roundToInt
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -57,6 +66,9 @@ fun SettingsScreen(
     state: PanaUiState,
     onBack: () -> Unit,
     onUpdateOfflineConfig: ((OfflineAudioConfig) -> OfflineAudioConfig) -> Unit,
+    onCommitStorageLimitGb: (Int) -> Unit,
+    onConfirmStorageLimitChange: () -> Unit,
+    onDismissStorageLimitChange: () -> Unit,
     onUpdateServerAudioSettings: ((ServerAudioSettings) -> ServerAudioSettings) -> Unit,
     onTriggerOfflineSyncNow: () -> Unit,
     onOpenManualImport: () -> Unit,
@@ -273,6 +285,15 @@ fun SettingsScreen(
                     }
 
                     if (state.offlineConfig.downloadMode == OfflineDownloadMode.EVERYTHING) {
+                        var draftStorageGb by remember(state.offlineConfig.maxUnpinnedStorageGb, state.pendingStorageLimitChange) {
+                            mutableFloatStateOf(
+                                (state.pendingStorageLimitChange?.targetGb ?: state.offlineConfig.maxUnpinnedStorageGb)
+                                    .toFloat()
+                                    .coerceIn(4f, 128f)
+                            )
+                        }
+                        val displayGb = draftStorageGb.roundToInt().coerceIn(4, 128)
+
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -280,7 +301,7 @@ fun SettingsScreen(
                             ) {
                                 Text(stringResource(R.string.settings_storage_limit), color = colors.muted, fontSize = 12.sp)
                                 Text(
-                                    stringResource(R.string.settings_storage_gb, state.offlineConfig.maxUnpinnedStorageGb),
+                                    stringResource(R.string.settings_storage_gb, displayGb),
                                     color = colors.accent,
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.SemiBold
@@ -288,8 +309,17 @@ fun SettingsScreen(
                             }
 
                             Slider(
-                                value = state.offlineConfig.maxUnpinnedStorageGb.toFloat(),
-                                onValueChange = { gb -> onUpdateOfflineConfig { it.copy(maxUnpinnedStorageGb = gb.toInt()) } },
+                                value = draftStorageGb,
+                                onValueChange = { gb ->
+                                    draftStorageGb = gb.coerceIn(4f, 128f)
+                                },
+                                onValueChangeFinished = {
+                                    val committed = draftStorageGb.roundToInt().coerceIn(4, 128)
+                                    draftStorageGb = committed.toFloat()
+                                    if (committed != state.offlineConfig.maxUnpinnedStorageGb) {
+                                        onCommitStorageLimitGb(committed)
+                                    }
+                                },
                                 valueRange = 4f..128f,
                                 steps = 30,
                                 colors = SliderDefaults.colors(
@@ -597,6 +627,46 @@ fun SettingsScreen(
                 )
             }
         }
+    }
+
+    state.pendingStorageLimitChange?.let { pending ->
+        AlertDialog(
+            onDismissRequest = onDismissStorageLimitChange,
+            containerColor = colors.chrome,
+            titleContentColor = colors.text,
+            textContentColor = colors.muted,
+            title = {
+                Text(
+                    text = stringResource(R.string.storage_limit_confirm_title, pending.targetGb),
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            },
+            text = {
+                Text(
+                    text = stringResource(
+                        R.string.storage_limit_confirm_message,
+                        pending.tracksToRemove,
+                        formatByteSize(pending.bytesToFree)
+                    ),
+                    fontSize = 13.sp
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = onDismissStorageLimitChange) {
+                    Text(stringResource(R.string.storage_limit_keep_current), color = colors.muted)
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = onConfirmStorageLimitChange,
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.accentFg)
+                ) {
+                    Text(stringResource(R.string.storage_limit_confirm_btn), fontWeight = FontWeight.SemiBold)
+                }
+            }
+        )
     }
 }
 

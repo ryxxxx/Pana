@@ -130,6 +130,7 @@
     <string name="action_unpin_from_top">Unpin from Top</string>
     <string name="action_download_offline">Download Offline</string>
     <string name="action_remove_download">Remove Offline Download</string>
+    <string name="action_export_to_storage">Export to Storage</string>
     <string name="action_request">Request</string>
     <string name="action_request_song">Request Song via Soulseek</string>
     <string name="action_request_album">Request Album via Soulseek</string>
@@ -229,6 +230,10 @@
     <string name="notif_offline_channel">Offline Downloads</string>
     <string name="settings_storage_limit">Storage Limit</string>
     <string name="settings_storage_gb">%1$d GB</string>
+    <string name="storage_limit_confirm_title">Lower storage limit to %1$d GB?</string>
+    <string name="storage_limit_confirm_message">This will remove %1$d cached tracks (%2$s) that exceed the new limit. Pinned albums, playlists, and favourites will be kept.</string>
+    <string name="storage_limit_keep_current">Keep Current</string>
+    <string name="storage_limit_confirm_btn">Lower Limit</string>
     <string name="settings_offline_summary">%1$d tracks • %2$s</string>
     <string name="settings_syncing_progress">Syncing %1$d/%2$d…</string>
     <string name="settings_syncing_generic">Syncing offline…</string>
@@ -271,5 +276,15 @@
     <string name="msg_tracklist_refreshed">Refreshing tracklist for \"%1$s\"</string>
     <string name="msg_deleted_from_server">Deleted \"%1$s\" from server</string>
     <string name="msg_offline_sync_started">Offline sync scheduled</string>
+    <string name="msg_storage_limit_updated">Storage limit set to %1$d GB</string>
     <string name="msg_new_tracks_ready">New tracks imported on Jellyfin</string>
+    <string name="export_progress_label">Exporting %1$s</string>
+    <string name="export_progress_count">%1$d/%2$d</string>
+    <string name="msg_export_in_progress">An export is already in progress</string>
+    <string name="msg_export_no_tracks">No available tracks to export</string>
+    <string name="msg_export_track_done">Exported \"%1$s\"</string>
+    <string name="msg_export_collection_done">Exported %1$d tracks from \"%2$s\"</string>
+    <string name="msg_export_partial">Exported %1$d/%2$d tracks from \"%3$s\"</string>
+    <string name="msg_export_failed">Export failed: %1$s</string>
+    <string name="msg_export_cancelled">Export cancelled</string>
 </resources>

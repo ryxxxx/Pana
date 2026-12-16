@@ -1,6 +1,9 @@
 package app.pana.mobile.ui
 
+import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.ContentTransform
@@ -51,6 +54,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.DriveFileMove
 import androidx.compose.material.icons.automirrored.rounded.LibraryBooks
 import androidx.compose.material.icons.automirrored.rounded.ManageSearch
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
@@ -89,6 +93,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -166,6 +171,16 @@ fun PanaApp(viewModel: PanaViewModel) {
     var miniArtOriginInRoot by remember { mutableStateOf<Offset?>(null) }
     var miniArtSizePx by remember { mutableStateOf<Float?>(null) }
     var activeActionMenu by remember { mutableStateOf<RowActionMenu?>(null) }
+    var pendingExportHandler by remember { mutableStateOf<((Uri) -> Unit)?>(null) }
+    val exportFolderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        val handler = pendingExportHandler
+        pendingExportHandler = null
+        if (treeUri != null && handler != null) {
+            handler(treeUri)
+        }
+    }
     val snackbarHostState = remember { SnackbarHostState() }
 
     LaunchedEffect(state.snackbarMessage) {
@@ -196,6 +211,7 @@ fun PanaApp(viewModel: PanaViewModel) {
         }
 
         val canHandleBack = state.pendingServerDelete != null ||
+            state.pendingStorageLimitChange != null ||
             state.showSignOutConfirm ||
             activeActionMenu != null ||
             state.editionPicker != null ||
@@ -211,6 +227,7 @@ fun PanaApp(viewModel: PanaViewModel) {
         BackHandler(enabled = canHandleBack) {
             when {
                 state.pendingServerDelete != null -> viewModel.dismissDeleteFromServer()
+                state.pendingStorageLimitChange != null -> viewModel.dismissStorageLimitChange()
                 state.showSignOutConfirm -> viewModel.dismissSignOut()
                 activeActionMenu != null -> activeActionMenu = null
                 state.editionPicker != null -> viewModel.dismissAlbumEditionsPicker()
@@ -227,6 +244,15 @@ fun PanaApp(viewModel: PanaViewModel) {
 
         val ctx = LocalContext.current
         val panaConnect = state.session?.panaConnectAvailable == true
+
+        val requestExportToFolder: ((Uri) -> Unit) -> Unit = { onPicked ->
+            if (state.exportProgress != null) {
+                viewModel.notifyExportInProgress()
+            } else {
+                pendingExportHandler = onPicked
+                exportFolderLauncher.launch(viewModel.lastExportTreeUri())
+            }
+        }
 
         val navigateToArtists: (List<String>, String, String?) -> Unit = { artistsList, subtitleText, cover ->
             val distinct = artistsList
@@ -294,6 +320,16 @@ fun PanaApp(viewModel: PanaViewModel) {
                                 ) { viewModel.togglePinCollection(col.id) }
                             )
                         }
+                        add(
+                            SheetActionItem(
+                                label = ctx.getString(R.string.action_export_to_storage),
+                                icon = Icons.AutoMirrored.Rounded.DriveFileMove
+                            ) {
+                                requestExportToFolder { uri ->
+                                    viewModel.exportCollectionToExternalStorage(uri, col)
+                                }
+                            }
+                        )
                         if (col.kind == CollectionKind.PLAYLIST && !isSmartFav && !col.id.startsWith("imp_")) {
                             add(
                                 SheetActionItem(
@@ -406,6 +442,27 @@ fun PanaApp(viewModel: PanaViewModel) {
                                 viewModel.removeTrackFromPlaylist(parentCollection.id, track)
                             })
                         }
+                        add(
+                            SheetActionItem(
+                                label = ctx.getString(R.string.action_export_to_storage),
+                                icon = Icons.AutoMirrored.Rounded.DriveFileMove
+                            ) {
+                                requestExportToFolder { uri ->
+                                    viewModel.exportTrackToExternalStorage(uri, track)
+                                }
+                            }
+                        )
+                    } else if (!track.localFilePath.isNullOrBlank()) {
+                        add(
+                            SheetActionItem(
+                                label = ctx.getString(R.string.action_export_to_storage),
+                                icon = Icons.AutoMirrored.Rounded.DriveFileMove
+                            ) {
+                                requestExportToFolder { uri ->
+                                    viewModel.exportTrackToExternalStorage(uri, track)
+                                }
+                            }
+                        )
                     } else if (panaConnect) {
                         add(SheetActionItem(ctx.getString(R.string.action_request_song), Icons.Rounded.Download, highlight = true) { viewModel.requestMissingTrack(track) })
                         add(SheetActionItem(ctx.getString(R.string.action_choose_soulseek_source), Icons.AutoMirrored.Rounded.ManageSearch) { viewModel.openTrackSoulseekPicker(track) })
@@ -675,6 +732,9 @@ fun PanaApp(viewModel: PanaViewModel) {
                             state = state,
                             onBack = { viewModel.openSettings(false) },
                             onUpdateOfflineConfig = viewModel::updateOfflineConfig,
+                            onCommitStorageLimitGb = viewModel::requestStorageLimitChange,
+                            onConfirmStorageLimitChange = viewModel::confirmStorageLimitChange,
+                            onDismissStorageLimitChange = viewModel::dismissStorageLimitChange,
                             onUpdateServerAudioSettings = viewModel::updateServerAudioSettings,
                             onTriggerOfflineSyncNow = viewModel::triggerOfflineSyncNow,
                             onOpenManualImport = viewModel::openManualPlaylistImport,
@@ -713,6 +773,103 @@ fun PanaApp(viewModel: PanaViewModel) {
                     .padding(top = 8.dp, start = 16.dp, end = 16.dp)
                     .zIndex(9f)
             )
+
+            AnimatedVisibility(
+                visible = state.exportProgress != null,
+                enter = fadeIn(tween(180)) + slideInVertically(tween(200)) { -it },
+                exit = fadeOut(tween(150)) + slideOutVertically(tween(160)) { -it },
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(top = 10.dp, start = 16.dp, end = 16.dp)
+                    .zIndex(8.5f)
+            ) {
+                state.exportProgress?.let { prog ->
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = colors.chrome,
+                        border = BorderStroke(1.dp, colors.border),
+                        shadowElevation = 6.dp,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    CircularProgressIndicator(
+                                        color = colors.accent,
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.export_progress_label, prog.label),
+                                        color = colors.text,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    if (prog.total > 1) {
+                                        Text(
+                                            text = stringResource(R.string.export_progress_count, prog.completed, prog.total),
+                                            color = colors.accent,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = viewModel::cancelExternalExport,
+                                        modifier = Modifier.size(26.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = stringResource(R.string.cd_close),
+                                            tint = colors.muted,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            if (prog.total > 1) {
+                                LinearProgressIndicator(
+                                    progress = { (prog.completed.toFloat() / prog.total.toFloat()).coerceIn(0f, 1f) },
+                                    color = colors.accent,
+                                    trackColor = colors.border,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(3.dp)
+                                        .clip(CircleShape)
+                                )
+                            } else {
+                                LinearProgressIndicator(
+                                    color = colors.accent,
+                                    trackColor = colors.border,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(3.dp)
+                                        .clip(CircleShape)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
 
             // Full Now Playing Sheet (driven by continuous shared-artwork open/drag fraction)
             var lastPlayedTrack by remember { mutableStateOf<Track?>(null) }

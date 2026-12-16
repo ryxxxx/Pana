@@ -2,7 +2,9 @@ package app.pana.mobile.viewmodel
 
 import android.app.Application
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
+import android.net.Uri
 import androidx.compose.ui.graphics.Color
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -41,11 +43,13 @@ import app.pana.core.playback.PanaPlayerController
 import app.pana.core.playback.PlaybackState
 import app.pana.core.playback.SecureSessionStore
 import app.pana.mobile.R
+import app.pana.mobile.offline.PanaExternalExporter
 import app.pana.mobile.offline.PanaOfflineSyncWorker
 import app.pana.mobile.ui.theme.AlbumAccentExtractor
 import app.pana.mobile.ui.theme.DefaultPanaFallbackAccent
 import coil3.SingletonImageLoader
 import coil3.memory.MemoryCache
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -104,6 +108,18 @@ data class ServerDeleteTarget(
     val id: String,
     val title: String,
     val isCollection: Boolean
+)
+
+data class PendingStorageLimitChange(
+    val targetGb: Int,
+    val tracksToRemove: Int,
+    val bytesToFree: Long
+)
+
+data class ExportProgressState(
+    val label: String,
+    val completed: Int,
+    val total: Int
 )
 
 data class EditionPickerContext(
@@ -203,6 +219,8 @@ data class PanaUiState(
     val trackPendingPlaylistAdd: Track? = null,
     val playlistPendingEdit: MusicCollection? = null,
     val pendingServerDelete: ServerDeleteTarget? = null,
+    val pendingStorageLimitChange: PendingStorageLimitChange? = null,
+    val exportProgress: ExportProgressState? = null,
     val showSignOutConfirm: Boolean = false,
     val snackbarMessage: String? = null
 ) {
@@ -232,6 +250,7 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
     private val json = Json { ignoreUnknownKeys = true }
     private val dao = PanaDatabase.getInstance(appContext).panaDao()
     private val api = PanaApiClient()
+    private val exporter = PanaExternalExporter(appContext, api)
     private val player = PanaPlayerController(appContext)
 
     private var probeJob: Job? = null
@@ -240,6 +259,8 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
     private var acquisitionPollJob: Job? = null
     private var postAcquisitionRefreshJob: Job? = null
     private var offlineScheduleJob: Job? = null
+    private var recomputePlanJob: Job? = null
+    private var externalExportJob: Job? = null
     private var lyricsFetchJob: Job? = null
     private var sleepTimerJob: Job? = null
     private val pendingTrackedJobIds = mutableSetOf<String>()
@@ -278,7 +299,12 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch {
             PanaOfflineSyncWorker.observeWorkInfos(appContext).collect { infos ->
-                val activeInfo = infos.firstOrNull()
+                // Prefer an actively RUNNING worker over a queued APPEND_OR_REPLACE follow-up
+                // so chaining follow-up work never resets displayed download progress to 0/0.
+                val activeInfo = infos.firstOrNull { it.state == WorkInfo.State.RUNNING }
+                    ?: infos.firstOrNull { it.state == WorkInfo.State.ENQUEUED }
+                    ?: infos.firstOrNull { it.state == WorkInfo.State.SUCCEEDED }
+                    ?: infos.firstOrNull()
                 if (activeInfo == null) {
                     _uiState.update { it.copy(isOfflineSyncRunning = false) }
                     return@collect
@@ -301,6 +327,7 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
                     refreshOfflineStorageStats()
                     if (activeInfo.state == WorkInfo.State.SUCCEEDED) {
                         syncLocalFilePathsIntoMemory()
+                        recomputeOfflinePlan()
                     }
                 }
             }
@@ -1704,6 +1731,7 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
     fun updateOfflineConfig(transform: (OfflineAudioConfig) -> OfflineAudioConfig) {
         val prev = _uiState.value.offlineConfig
         val next = transform(prev)
+        if (next == prev) return
         persistOfflineConfig(next)
         _uiState.update { it.copy(offlineConfig = next) }
         PanaOfflineSyncWorker.enqueuePeriodic(appContext, next.wifiOnly)
@@ -1712,6 +1740,270 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
         scheduleOfflineSyncDebounced(
             policy = if (restartNeeded) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.APPEND_OR_REPLACE
         )
+    }
+
+    /**
+     * Commits a storage limit change only after the user releases the slider.
+     * - Increasing the limit (or lowering it when nothing currently on disk exceeds the cap)
+     *   applies immediately without interrupting an active sync or deleting local files.
+     * - Lowering the limit below currently cached unpinned storage asks for confirmation first
+     *   with the exact number of tracks and bytes that would be freed.
+     */
+    fun requestStorageLimitChange(newGb: Int) {
+        val clamped = newGb.coerceIn(4, 128)
+        val prev = _uiState.value.offlineConfig
+        if (clamped == prev.maxUnpinnedStorageGb) {
+            _uiState.update { it.copy(pendingStorageLimitChange = null) }
+            return
+        }
+
+        if (clamped > prev.maxUnpinnedStorageGb) {
+            applyStorageLimitChange(clamped, needsSync = true)
+            return
+        }
+
+        viewModelScope.launch {
+            val (evictCount, evictBytes) = withContext(Dispatchers.IO) {
+                computeStorageLimitEvictionImpact(clamped)
+            }
+            if (evictCount > 0) {
+                _uiState.update {
+                    it.copy(
+                        pendingStorageLimitChange = PendingStorageLimitChange(
+                            targetGb = clamped,
+                            tracksToRemove = evictCount,
+                            bytesToFree = evictBytes
+                        )
+                    )
+                }
+            } else {
+                // Nothing currently on disk exceeds the new cap: apply quietly without cancelling active downloads.
+                // The running sync worker reads the updated cap between tracks and stops naturally once reached.
+                applyStorageLimitChange(clamped, needsSync = false)
+            }
+        }
+    }
+
+    fun confirmStorageLimitChange() {
+        val pending = _uiState.value.pendingStorageLimitChange ?: return
+        _uiState.update { it.copy(pendingStorageLimitChange = null) }
+        applyStorageLimitChange(pending.targetGb, needsSync = true)
+    }
+
+    fun dismissStorageLimitChange() {
+        _uiState.update { it.copy(pendingStorageLimitChange = null) }
+    }
+
+    private fun applyStorageLimitChange(targetGb: Int, needsSync: Boolean) {
+        val prev = _uiState.value.offlineConfig
+        val next = prev.copy(maxUnpinnedStorageGb = targetGb)
+        persistOfflineConfig(next)
+        _uiState.update { it.copy(offlineConfig = next, pendingStorageLimitChange = null) }
+        recomputeOfflinePlan()
+        if (needsSync) {
+            // Never REPLACE an actively running sync on a storage-limit change; chain cleanly after it finishes.
+            val policy = if (_uiState.value.isOfflineSyncRunning) {
+                ExistingWorkPolicy.APPEND_OR_REPLACE
+            } else {
+                ExistingWorkPolicy.KEEP
+            }
+            scheduleOfflineSyncDebounced(policy = policy)
+        }
+        showMessage(str(R.string.msg_storage_limit_updated, targetGb))
+    }
+
+    private suspend fun computeStorageLimitEvictionImpact(targetGb: Int): Pair<Int, Long> {
+        val allCols = dao.getAllCollections()
+        val allTracks = dao.getAllTracks().associateBy { it.id }
+        val crossRefs = dao.getAllCrossRefs().groupBy { it.collectionId }
+        val downloadEverything = _uiState.value.offlineConfig.downloadMode == OfflineDownloadMode.EVERYTHING
+
+        val units = allCols.map { col ->
+            val colTracks = crossRefs[col.id].orEmpty()
+                .mapNotNull { ref -> allTracks[ref.trackId] }
+                .filter { it.isAvailableOnJellyfin }
+                .map { entity ->
+                    val actualSize = entity.localFilePath
+                        ?.let { path -> File(path).takeIf { f -> f.exists() }?.length() }
+                        ?.takeIf { it > 0L }
+                        ?: entity.estimatedSizeBytes.coerceAtLeast(1_000_000L)
+                    OfflineTrackSize(entity.id, actualSize)
+                }
+            val isPinnedUnit = col.isExplicitlyDownloaded ||
+                col.id in explicitDownloadIds ||
+                col.isFavorite ||
+                col.id == SMART_FAVOURITES_PLAYLIST_ID
+            OfflineCollectionUnit(
+                id = col.id,
+                kind = col.toDomain().kind,
+                isExplicitlyDownloaded = isPinnedUnit,
+                lastAccessedEpochMs = col.lastAccessedEpochMs,
+                tracks = colTracks
+            )
+        }
+
+        if (units.none { it.tracks.isNotEmpty() }) return 0 to 0L
+
+        val onDiskById = allTracks.values
+            .filter { !it.localFilePath.isNullOrBlank() && File(it.localFilePath!!).exists() }
+            .associateBy { it.id }
+        if (onDiskById.isEmpty()) return 0 to 0L
+
+        val plan = AtomicOfflinePlanner.computePlan(
+            allCollections = units,
+            currentlyOnDiskTrackIds = onDiskById.keys,
+            autoDownloadUnpinned = downloadEverything,
+            maxUnpinnedBytes = targetGb.toLong() * 1_000_000_000L
+        )
+        val toDelete = plan.tracksToDeleteFromDisk
+        val bytesToFree = toDelete.sumOf { id ->
+            onDiskById[id]?.localFilePath?.let { File(it).length() } ?: 0L
+        }
+        return toDelete.size to bytesToFree
+    }
+
+    // -------------------------------------------------------------------------
+    // Export to External Storage (Storage Access Framework)
+    // -------------------------------------------------------------------------
+
+    fun lastExportTreeUri(): Uri? =
+        prefs.getString("last_export_tree_uri", null)?.let { raw -> runCatching { Uri.parse(raw) }.getOrNull() }
+
+    private fun rememberExportTreeUri(treeUri: Uri) {
+        runCatching {
+            appContext.contentResolver.takePersistableUriPermission(
+                treeUri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            )
+        }
+        prefs.edit().putString("last_export_tree_uri", treeUri.toString()).apply()
+    }
+
+    fun notifyExportInProgress() {
+        showMessage(str(R.string.msg_export_in_progress))
+    }
+
+    fun cancelExternalExport() {
+        externalExportJob?.cancel()
+        externalExportJob = null
+        _uiState.update { it.copy(exportProgress = null) }
+        showMessage(str(R.string.msg_export_cancelled))
+    }
+
+    fun exportTrackToExternalStorage(treeUri: Uri, track: Track) {
+        if (externalExportJob?.isActive == true) {
+            showMessage(str(R.string.msg_export_in_progress))
+            return
+        }
+        rememberExportTreeUri(treeUri)
+        val session = _uiState.value.session
+        val bitrate = _uiState.value.offlineConfig.clientTranscodeBitrateKbps
+
+        externalExportJob = viewModelScope.launch {
+            try {
+                val hydratedTrack = mergeWithLocalPaths(listOf(track)).first()
+                _uiState.update { it.copy(exportProgress = ExportProgressState(hydratedTrack.title, 0, 1)) }
+                val summary = exporter.exportSingleTrack(
+                    treeUri = treeUri,
+                    track = hydratedTrack,
+                    session = session,
+                    transcodeBitrateKbps = bitrate
+                ) { done, total ->
+                    _uiState.update { it.copy(exportProgress = ExportProgressState(hydratedTrack.title, done, total)) }
+                }
+                _uiState.update { it.copy(exportProgress = null) }
+                if (summary.exportedCount > 0) {
+                    showMessage(str(R.string.msg_export_track_done, hydratedTrack.title))
+                } else {
+                    showMessage(str(R.string.msg_export_failed, hydratedTrack.title))
+                }
+            } catch (_: CancellationException) {
+                _uiState.update { it.copy(exportProgress = null) }
+            } catch (ex: Exception) {
+                _uiState.update { it.copy(exportProgress = null) }
+                showMessage(str(R.string.msg_export_failed, ex.message ?: track.title))
+            }
+        }
+    }
+
+    fun exportCollectionToExternalStorage(treeUri: Uri, collection: MusicCollection) {
+        if (externalExportJob?.isActive == true) {
+            showMessage(str(R.string.msg_export_in_progress))
+            return
+        }
+        rememberExportTreeUri(treeUri)
+        val session = _uiState.value.session
+        val bitrate = _uiState.value.offlineConfig.clientTranscodeBitrateKbps
+
+        externalExportJob = viewModelScope.launch {
+            try {
+                _uiState.update { it.copy(exportProgress = ExportProgressState(collection.title, 0, collection.ownedTrackCount.coerceAtLeast(1))) }
+
+                val rawTracks = resolveExportableCollectionTracks(collection, session)
+                if (rawTracks.isEmpty()) {
+                    _uiState.update { it.copy(exportProgress = null) }
+                    showMessage(str(R.string.msg_export_no_tracks))
+                    return@launch
+                }
+
+                val ordered = if (collection.kind == CollectionKind.ALBUM) {
+                    rawTracks.sortedWith(compareBy<Track> { it.discNumber }.thenBy { it.trackNumber })
+                } else {
+                    rawTracks
+                }
+
+                val summary = exporter.exportCollection(
+                    treeUri = treeUri,
+                    collection = collection,
+                    tracks = ordered,
+                    session = session,
+                    transcodeBitrateKbps = bitrate
+                ) { done, total ->
+                    _uiState.update { it.copy(exportProgress = ExportProgressState(collection.title, done, total)) }
+                }
+
+                _uiState.update { it.copy(exportProgress = null) }
+                when {
+                    summary.exportedCount == 0 -> showMessage(str(R.string.msg_export_failed, collection.title))
+                    summary.failedCount == 0 -> showMessage(str(R.string.msg_export_collection_done, summary.exportedCount, collection.title))
+                    else -> showMessage(str(R.string.msg_export_partial, summary.exportedCount, summary.totalCount, collection.title))
+                }
+            } catch (_: CancellationException) {
+                _uiState.update { it.copy(exportProgress = null) }
+            } catch (ex: Exception) {
+                _uiState.update { it.copy(exportProgress = null) }
+                showMessage(str(R.string.msg_export_failed, ex.message ?: collection.title))
+            }
+        }
+    }
+
+    private suspend fun resolveExportableCollectionTracks(
+        collection: MusicCollection,
+        session: JellyfinSession?
+    ): List<Track> {
+        val inMemory = collection.tracks.filter { it.isAvailableOnJellyfin || !it.localFilePath.isNullOrBlank() }
+        if (inMemory.isNotEmpty()) return mergeWithLocalPaths(inMemory)
+
+        val fromRoom = withContext(Dispatchers.IO) {
+            dao.getTracksForCollection(collection.id)
+                .map { it.toDomain() }
+                .filter { it.isAvailableOnJellyfin || !it.localFilePath.isNullOrBlank() }
+        }
+        if (fromRoom.isNotEmpty()) return mergeWithLocalPaths(fromRoom)
+
+        if (session == null) return emptyList()
+        val fetched = if (collection.id == SMART_FAVOURITES_PLAYLIST_ID) {
+            api.fetchFavoriteTracks(session)
+        } else {
+            api.fetchJellyfinCollectionTracks(session, collection)
+        }.getOrDefault(emptyList())
+
+        if (fetched.isNotEmpty()) {
+            val merged = mergeWithLocalPaths(fetched)
+            persistCollectionTracks(collection.id, merged)
+            return merged
+        }
+        return emptyList()
     }
 
     fun triggerOfflineSyncNow() {
@@ -2439,7 +2731,15 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun persistCollectionTracks(collectionId: String, tracks: List<Track>) = withContext(Dispatchers.IO) {
         val existingById = dao.getAllTracks().associateBy { it.id }
-        val entities = tracks.map { t -> t.toEntity(existingById[t.id]?.localFilePath) }
+        val entities = tracks.map { t ->
+            val existing = existingById[t.id]
+            val entity = t.toEntity(existing?.localFilePath)
+            if (!existing?.localFilePath.isNullOrBlank() && existing!!.estimatedSizeBytes > 0L) {
+                entity.copy(estimatedSizeBytes = existing.estimatedSizeBytes)
+            } else {
+                entity
+            }
+        }
         dao.upsertTracks(entities)
         dao.clearCrossRefsForCollection(collectionId)
         dao.upsertCrossRefs(tracks.mapIndexed { idx, t -> CollectionTrackCrossRef(collectionId, t.id, idx) })
@@ -2625,40 +2925,84 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun recomputeOfflinePlan() {
-        val state = _uiState.value
-        val downloadEverything = state.offlineConfig.downloadMode == OfflineDownloadMode.EVERYTHING
-        val units = state.collections.map { col ->
-            val isPinnedUnit = col.isExplicitlyDownloaded ||
-                col.id in explicitDownloadIds ||
-                col.isFavorite ||
-                col.id == SMART_FAVOURITES_PLAYLIST_ID
-            OfflineCollectionUnit(
-                id = col.id,
-                kind = col.kind,
-                isExplicitlyDownloaded = isPinnedUnit,
-                lastAccessedEpochMs = col.lastAccessedEpochMs,
-                tracks = col.tracks
-                    .filter { it.isAvailableOnJellyfin }
-                    .map { OfflineTrackSize(it.id, it.estimatedSizeBytes) }
-            )
-        }
-        val maxBytes = state.offlineConfig.maxUnpinnedStorageGb.toLong() * 1_000_000_000L
-        val plan = AtomicOfflinePlanner.computePlan(
-            allCollections = units,
-            currentlyOnDiskTrackIds = emptySet(),
-            autoDownloadUnpinned = downloadEverything,
-            maxUnpinnedBytes = maxBytes
-        )
-        _uiState.update { s ->
-            s.copy(
-                offlinePlan = plan,
-                collections = s.collections.map { col ->
-                    col.copy(
-                        isExplicitlyDownloaded = col.isExplicitlyDownloaded || col.id in explicitDownloadIds || col.id == SMART_FAVOURITES_PLAYLIST_ID,
-                        isAutoCachedOffline = col.id in plan.autoCachedCollectionIds
-                    )
+        recomputePlanJob?.cancel()
+        recomputePlanJob = viewModelScope.launch {
+            val state = _uiState.value
+            val downloadEverything = state.offlineConfig.downloadMode == OfflineDownloadMode.EVERYTHING
+            val maxBytes = state.offlineConfig.maxUnpinnedStorageGb.toLong() * 1_000_000_000L
+
+            val plan = withContext(Dispatchers.IO) {
+                val roomCols = dao.getAllCollections()
+                val roomTracks = dao.getAllTracks().associateBy { it.id }
+                val crossRefs = dao.getAllCrossRefs().groupBy { it.collectionId }
+                val inMemById = state.collections.associateBy { it.id }
+
+                val units = if (roomCols.isNotEmpty()) {
+                    roomCols.map { col ->
+                        val colTracks = crossRefs[col.id].orEmpty()
+                            .mapNotNull { ref -> roomTracks[ref.trackId] }
+                            .filter { it.isAvailableOnJellyfin }
+                            .map { entity ->
+                                val actualSize = entity.localFilePath
+                                    ?.let { path -> File(path).takeIf { f -> f.exists() }?.length() }
+                                    ?.takeIf { it > 0L }
+                                    ?: entity.estimatedSizeBytes.coerceAtLeast(1_000_000L)
+                                OfflineTrackSize(entity.id, actualSize)
+                            }
+                        val fallbackInMem = if (colTracks.isEmpty()) {
+                            inMemById[col.id]?.tracks.orEmpty()
+                                .filter { it.isAvailableOnJellyfin }
+                                .map { OfflineTrackSize(it.id, it.estimatedSizeBytes.coerceAtLeast(1_000_000L)) }
+                        } else colTracks
+                        val isPinnedUnit = col.isExplicitlyDownloaded ||
+                            col.id in explicitDownloadIds ||
+                            col.isFavorite ||
+                            col.id == SMART_FAVOURITES_PLAYLIST_ID
+                        OfflineCollectionUnit(
+                            id = col.id,
+                            kind = col.toDomain().kind,
+                            isExplicitlyDownloaded = isPinnedUnit,
+                            lastAccessedEpochMs = col.lastAccessedEpochMs,
+                            tracks = fallbackInMem
+                        )
+                    }
+                } else {
+                    state.collections.map { col ->
+                        val isPinnedUnit = col.isExplicitlyDownloaded ||
+                            col.id in explicitDownloadIds ||
+                            col.isFavorite ||
+                            col.id == SMART_FAVOURITES_PLAYLIST_ID
+                        OfflineCollectionUnit(
+                            id = col.id,
+                            kind = col.kind,
+                            isExplicitlyDownloaded = isPinnedUnit,
+                            lastAccessedEpochMs = col.lastAccessedEpochMs,
+                            tracks = col.tracks
+                                .filter { it.isAvailableOnJellyfin }
+                                .map { OfflineTrackSize(it.id, it.estimatedSizeBytes.coerceAtLeast(1_000_000L)) }
+                        )
+                    }
                 }
-            )
+
+                AtomicOfflinePlanner.computePlan(
+                    allCollections = units,
+                    currentlyOnDiskTrackIds = emptySet(),
+                    autoDownloadUnpinned = downloadEverything,
+                    maxUnpinnedBytes = maxBytes
+                )
+            }
+
+            _uiState.update { s ->
+                s.copy(
+                    offlinePlan = plan,
+                    collections = s.collections.map { col ->
+                        col.copy(
+                            isExplicitlyDownloaded = col.isExplicitlyDownloaded || col.id in explicitDownloadIds || col.id == SMART_FAVOURITES_PLAYLIST_ID,
+                            isAutoCachedOffline = col.id in plan.autoCachedCollectionIds
+                        )
+                    }
+                )
+            }
         }
     }
 
@@ -2667,6 +3011,8 @@ class PanaViewModel(application: Application) : AndroidViewModel(application) {
         acquisitionPollJob?.cancel()
         postAcquisitionRefreshJob?.cancel()
         offlineScheduleJob?.cancel()
+        recomputePlanJob?.cancel()
+        externalExportJob?.cancel()
         lyricsFetchJob?.cancel()
         sleepTimerJob?.cancel()
         player.release()
